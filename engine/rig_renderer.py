@@ -1,0 +1,571 @@
+"""60 FPS hierarchical 9-bone Spine-2D chibi renderer using native segmented textures."""
+
+from __future__ import annotations
+
+import json
+import math
+import pathlib
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence
+
+from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+
+from core.models import AccessoryId, PetMood
+from core.paths import RESOURCE_ROOT
+from engine.accessories import paint_head_accessories
+from engine.animator import RenderPose
+
+DEFAULT_RIG_DIR = RESOURCE_ROOT / "assets" / "rig"
+DEFAULT_HOMU_PATH = RESOURCE_ROOT / "assets" / "accessories" / "homu_plush.png"
+
+
+@dataclass
+class _RigPart:
+    pixmap: QPixmap
+    pivot_canvas: QPointF
+    pivot_local: QPointF
+
+
+class ChibiRigRenderer:
+    """Renders hierarchical 9-bone skeleton (head->tails+accessory, waist->torso+arms+skirt, grounded legs)."""
+
+    _BODY_KEYS = (
+        "tail_left",
+        "tail_right",
+        "skirt_back",
+        "leg_left",
+        "leg_right",
+        "torso",
+        "arm_left",
+        "arm_right",
+    )
+    _SIDE_BODY_KEYS = (
+        "tail_far_side",
+        "tail_near_side",
+        "arm_back_side",
+        "skirt_back_side",
+        "leg_back_side",
+        "leg_front_side",
+        "torso_side",
+        "arm_front_side",
+    )
+
+    def __init__(self, rig_dir: Optional[pathlib.Path] = None) -> None:
+        self._dir = rig_dir or DEFAULT_RIG_DIR
+        self._parts: Dict[str, _RigPart] = {}
+        self._heads: Dict[str, _RigPart] = {}
+        self._side_parts: Dict[str, _RigPart] = {}
+        self._side_heads: Dict[str, _RigPart] = {}
+        self._meta: dict = {}
+        self._homu_pm: Optional[QPixmap] = None
+        self._homu_loaded: bool = False
+        self._cache_w: float = 560.0
+        self._cache_h: float = 700.0
+        self.ready: bool = False
+        self.has_side_rig: bool = False
+        self._load()
+
+    def _get_homu_pixmap(self) -> Optional[QPixmap]:
+        if not self._homu_loaded:
+            self._homu_loaded = True
+            if DEFAULT_HOMU_PATH.exists():
+                pm = QPixmap(str(DEFAULT_HOMU_PATH))
+                if not pm.isNull():
+                    self._homu_pm = pm
+        return self._homu_pm
+
+    def _load_part_entry(self, info: Optional[dict]) -> Optional[_RigPart]:
+        if not info:
+            return None
+        fp = self._dir / info["file"]
+        if not fp.exists():
+            return None
+        pm = QPixmap(str(fp))
+        if pm.isNull():
+            return None
+        pc = info["pivot_canvas"]
+        pl = info["pivot_local"]
+        return _RigPart(
+            pixmap=pm,
+            pivot_canvas=QPointF(float(pc[0]), float(pc[1])),
+            pivot_local=QPointF(float(pl[0]), float(pl[1])),
+        )
+
+    def _load(self) -> None:
+        meta_path = self._dir / "rig_meta.json"
+        if not meta_path.exists():
+            self.ready = False
+            self.has_side_rig = False
+            return
+        try:
+            self._meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            cw, ch = self._meta.get("cache_size", [560, 700])
+            self._cache_w = float(cw)
+            self._cache_h = float(ch)
+            parts_meta = self._meta.get("parts", {})
+            for key in self._BODY_KEYS:
+                part = self._load_part_entry(parts_meta.get(key))
+                if part is None:
+                    self.ready = False
+                    return
+                self._parts[key] = part
+            self._ensure_head("idle")
+            self.ready = "idle" in self._heads
+
+            side_meta = self._meta.get("side_parts", {})
+            side_ok = bool(side_meta)
+            for key in self._SIDE_BODY_KEYS:
+                part = self._load_part_entry(side_meta.get(key))
+                if part is None:
+                    side_ok = False
+                    break
+                self._side_parts[key] = part
+            for opt_key in (
+                "leg_front_upper_side",
+                "leg_front_lower_side",
+                "leg_back_upper_side",
+                "leg_back_lower_side",
+                "arm_front_upper_side",
+                "arm_front_lower_side",
+            ):
+                opt_part = self._load_part_entry(side_meta.get(opt_key))
+                if opt_part is not None:
+                    self._side_parts[opt_key] = opt_part
+            if side_ok:
+                self._ensure_side_head("idle")
+                side_ok = "idle" in self._side_heads
+            self.has_side_rig = side_ok
+        except Exception:
+            self.ready = False
+            self.has_side_rig = False
+
+    def _ensure_head(self, key: str) -> Optional[_RigPart]:
+        if key in self._heads:
+            return self._heads[key]
+        part = self._load_part_entry(self._meta.get("parts", {}).get(f"head_{key}"))
+        if part is not None:
+            self._heads[key] = part
+        return part
+
+    def _ensure_side_head(self, key: str) -> Optional[_RigPart]:
+        if key in self._side_heads:
+            return self._side_heads[key]
+        part = self._load_part_entry(self._meta.get("side_parts", {}).get(f"head_side_{key}"))
+        if part is not None:
+            self._side_heads[key] = part
+        return part
+
+    def _resolve_head(self, key: str) -> Optional[_RigPart]:
+        part = self._ensure_head(key)
+        if part is not None:
+            return part
+        if key in ("eat", "cheer"):
+            part = self._ensure_head("happy")
+            if part is not None:
+                return part
+        return self._ensure_head("idle")
+
+    def _resolve_side_head(self, key: str) -> Optional[_RigPart]:
+        part = self._ensure_side_head(key)
+        if part is not None:
+            return part
+        if key in ("eat", "cheer"):
+            part = self._ensure_side_head("happy")
+            if part is not None:
+                return part
+        return self._ensure_side_head("idle")
+
+    def _draw_part(
+        self,
+        painter: QPainter,
+        part: Optional[_RigPart],
+        origin_ref: QPointF,
+        deg: float = 0.0,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        sy: float = 1.0,
+    ) -> None:
+        if part is None:
+            return
+        painter.save()
+        painter.translate(
+            part.pivot_canvas.x() - origin_ref.x() + dx,
+            part.pivot_canvas.y() - origin_ref.y() + dy,
+        )
+        if abs(deg) > 1e-3:
+            painter.rotate(deg)
+        if abs(sy - 1.0) > 1e-3:
+            painter.scale(1.0, sy)
+        painter.drawPixmap(QPointF(-part.pivot_local.x(), -part.pivot_local.y()), part.pixmap)
+        painter.restore()
+
+    def _draw_rel(
+        self,
+        painter: QPainter,
+        key: str,
+        origin_ref: QPointF,
+        deg: float = 0.0,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        sy: float = 1.0,
+    ) -> None:
+        self._draw_part(painter, self._parts.get(key), origin_ref, deg=deg, dx=dx, dy=dy, sy=sy)
+
+    def _draw_articulated_side_limb(
+        self,
+        painter: QPainter,
+        upper_key: str,
+        lower_key: str,
+        fallback_key: str,
+        hip_deg: float,
+        joint_deg: float,
+        dy: float = 0.0,
+        sy: float = 1.0,
+        origin_ref: Optional[QPointF] = None,
+    ) -> None:
+        """Render 2-segment side limb (hip/shoulder -> knee/elbow) with seamless fallback."""
+        up = self._side_parts.get(upper_key)
+        lo = self._side_parts.get(lower_key)
+        ref = origin_ref or QPointF(0.0, 0.0)
+        if up is None or lo is None:
+            self._draw_part(painter, self._side_parts.get(fallback_key), ref, deg=hip_deg, dy=dy, sy=sy)
+            return
+        painter.save()
+        painter.translate(up.pivot_canvas.x() - ref.x(), up.pivot_canvas.y() - ref.y() + dy)
+        if abs(hip_deg) > 1e-3:
+            painter.rotate(hip_deg)
+        if abs(sy - 1.0) > 1e-3:
+            painter.scale(1.0, sy)
+        painter.drawPixmap(QPointF(-up.pivot_local.x(), -up.pivot_local.y()), up.pixmap)
+        painter.translate(lo.pivot_canvas.x() - up.pivot_canvas.x(), lo.pivot_canvas.y() - up.pivot_canvas.y())
+        if abs(joint_deg) > 1e-3:
+            painter.rotate(joint_deg)
+        painter.drawPixmap(QPointF(-lo.pivot_local.x(), -lo.pivot_local.y()), lo.pixmap)
+        painter.restore()
+
+    def _draw_homu_plush(self, painter: QPainter, cx_rel: float, cy_rel: float, pose: RenderPose, side: bool = False) -> None:
+        """Render the golden HOMU plushie cradled in Luna's arms with elastic hug squish."""
+        pm = self._get_homu_pixmap()
+        if pm is None:
+            return
+        target_h = 172.0 if side else 196.0
+        target_w = target_h * (pm.width() / max(1.0, float(pm.height())))
+        sq = pose.homu_squish
+        sx = (1.0 + 0.045 * sq) * (-1.0 if side else 1.0)
+        sy = 1.0 - 0.035 * sq
+        painter.save()
+        painter.translate(cx_rel, cy_rel + sq * 2.0)
+        painter.rotate(10.0 if side else pose.homu_rot_deg)
+        painter.scale(sx, sy)
+        dst = QRectF(-target_w * 0.5, -target_h * 0.5, target_w, target_h)
+        painter.drawPixmap(dst, pm, QRectF(0.0, 0.0, float(pm.width()), float(pm.height())))
+        painter.restore()
+
+    @staticmethod
+    def _paint_side_sunglasses(painter: QPainter, head_pivot: QPointF, t: float) -> None:
+        """Render true 90° side-profile dark crimson sunglasses with ear temple bar."""
+        bob = math.sin(t * 3.1) * 0.8
+        eye_x = 349.8 - head_pivot.x()
+        eye_y = 309.9 - head_pivot.y() + bob
+        ear_x = 240.0 - head_pivot.x()
+        ear_y = 326.0 - head_pivot.y() + bob * 0.6
+
+        ink = QColor(51, 27, 36)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # Sleek temple arm running from side lens back to ear
+        painter.setPen(QPen(ink, 4.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(ear_x, ear_y), QPointF(eye_x - 10.0, eye_y - 2.0))
+        painter.setPen(QPen(QColor(232, 188, 114), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(ear_x, ear_y), QPointF(eye_x - 10.0, eye_y - 2.0))
+
+        # Single foreshortened crimson-tinted side lens covering the side eye cleanly
+        lens = QPainterPath()
+        lens.addRoundedRect(QRectF(eye_x - 19.0, eye_y - 19.0, 36.0, 36.0), 12.0, 12.0)
+        lgrad = QLinearGradient(eye_x, eye_y - 19.0, eye_x, eye_y + 17.0)
+        lgrad.setColorAt(0.0, QColor(42, 14, 30, 232))
+        lgrad.setColorAt(0.55, QColor(118, 18, 48, 215))
+        lgrad.setColorAt(1.0, QColor(28, 10, 22, 235))
+        painter.setPen(QPen(ink, 4.4))
+        painter.setBrush(lgrad)
+        painter.drawPath(lens)
+        painter.save()
+        painter.setClipPath(lens)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 226, 238, 108))
+        shine = QPainterPath()
+        shine.moveTo(eye_x - 9.0, eye_y - 19.0)
+        shine.lineTo(eye_x - 1.0, eye_y - 19.0)
+        shine.lineTo(eye_x - 11.0, eye_y + 17.0)
+        shine.lineTo(eye_x - 18.0, eye_y + 17.0)
+        shine.closeSubpath()
+        painter.drawPath(shine)
+        painter.restore()
+        painter.restore()
+
+    def _paint_side_layers(
+        self,
+        painter: QPainter,
+        pose: RenderPose,
+        active_accs: List[AccessoryId],
+        curr_key: str,
+        prev_key: Optional[str],
+        upper_dy: float,
+    ) -> None:
+        torso_part = self._side_parts["torso_side"]
+        torso_pivot = torso_part.pivot_canvas
+        curr_head = self._resolve_side_head(curr_key)
+        prev_head = self._resolve_side_head(prev_key) if prev_key is not None else None
+        zero_pt = QPointF(0.0, 0.0)
+        show_homu = ((AccessoryId.HOMU_PLUSH in active_accs) or pose.is_hugging_homu) and pose.allow_homu
+
+        # 1. Head-locked twin-tails behind shoulders/head
+        if curr_head is not None:
+            head_pivot = curr_head.pivot_canvas
+            painter.save()
+            painter.translate(torso_pivot.x(), torso_pivot.y() + upper_dy)
+            if abs(pose.side_torso_rot_deg) > 1e-3:
+                painter.rotate(pose.side_torso_rot_deg)
+            painter.translate(
+                head_pivot.x() - torso_pivot.x() + pose.head_dx * 0.8,
+                head_pivot.y() - torso_pivot.y() + pose.head_dy * 2.0,
+            )
+            if abs(pose.side_head_rot_deg) > 1e-3:
+                painter.rotate(pose.side_head_rot_deg)
+            self._draw_part(painter, self._side_parts.get("tail_far_side"), head_pivot, deg=pose.side_tail_far_deg)
+            self._draw_part(painter, self._side_parts.get("tail_near_side"), head_pivot, deg=pose.side_tail_near_deg)
+            painter.restore()
+
+        # 2. Far background arm BEHIND torso & trailing coat-tail
+        painter.save()
+        painter.translate(torso_pivot.x(), torso_pivot.y() + upper_dy)
+        if abs(pose.side_torso_rot_deg) > 1e-3:
+            painter.rotate(pose.side_torso_rot_deg)
+        self._draw_part(painter, self._side_parts.get("arm_back_side"), torso_pivot, deg=pose.side_arm_back_deg)
+        painter.restore()
+
+        # 3. Trailing coat-tails & articulated 2-segment far/near 90° stride legs
+        self._draw_part(painter, self._side_parts.get("skirt_back_side"), zero_pt, deg=pose.side_skirt_rot_deg, dy=upper_dy * 0.85)
+        self._draw_articulated_side_limb(
+            painter,
+            "leg_back_upper_side",
+            "leg_back_lower_side",
+            "leg_back_side",
+            hip_deg=pose.side_leg_back_deg,
+            joint_deg=pose.side_knee_back_deg,
+            dy=pose.side_leg_back_dy * 2.0,
+            sy=pose.side_leg_back_sy,
+        )
+        self._draw_articulated_side_limb(
+            painter,
+            "leg_front_upper_side",
+            "leg_front_lower_side",
+            "leg_front_side",
+            hip_deg=pose.side_leg_front_deg,
+            joint_deg=pose.side_knee_front_deg,
+            dy=pose.side_leg_front_dy * 2.0,
+            sy=pose.side_leg_front_sy,
+        )
+
+        # 4. Foreground upper body: 90° torso -> optional HOMU -> articulated near arm -> 90° head + stacked accessories
+        painter.save()
+        painter.translate(torso_pivot.x(), torso_pivot.y() + upper_dy)
+        if abs(pose.side_torso_rot_deg) > 1e-3:
+            painter.rotate(pose.side_torso_rot_deg)
+        painter.drawPixmap(QPointF(-torso_part.pivot_local.x(), -torso_part.pivot_local.y()), torso_part.pixmap)
+        if show_homu:
+            self._draw_homu_plush(painter, 48.0, -44.0, pose, side=True)
+        self._draw_articulated_side_limb(
+            painter,
+            "arm_front_upper_side",
+            "arm_front_lower_side",
+            "arm_front_side",
+            hip_deg=pose.side_arm_front_deg,
+            joint_deg=pose.side_elbow_front_deg,
+            origin_ref=torso_pivot,
+        )
+
+        if curr_head is not None:
+            head_pivot = curr_head.pivot_canvas
+            painter.save()
+            painter.translate(
+                head_pivot.x() - torso_pivot.x() + pose.head_dx * 0.8,
+                head_pivot.y() - torso_pivot.y() + pose.head_dy * 2.0,
+            )
+            if abs(pose.side_head_rot_deg) > 1e-3:
+                painter.rotate(pose.side_head_rot_deg)
+            dst_pos = QPointF(-curr_head.pivot_local.x(), -curr_head.pivot_local.y())
+            if prev_head is not None:
+                painter.setOpacity(1.0)
+                painter.drawPixmap(QPointF(-prev_head.pivot_local.x(), -prev_head.pivot_local.y()), prev_head.pixmap)
+                painter.setOpacity(max(0.0, min(1.0, pose.blend)))
+                painter.drawPixmap(dst_pos, curr_head.pixmap)
+            else:
+                painter.setOpacity(1.0)
+                painter.drawPixmap(dst_pos, curr_head.pixmap)
+            painter.setOpacity(1.0)
+
+            head_only = [a for a in active_accs if a not in (AccessoryId.NONE, AccessoryId.HOMU_PLUSH)]
+            if AccessoryId.SUNGLASSES in head_only:
+                self._paint_side_sunglasses(painter, head_pivot, pose.time_sec)
+            other_head = [a for a in head_only if a != AccessoryId.SUNGLASSES]
+            if other_head:
+                painter.translate(
+                    self._cache_w * 0.5 - head_pivot.x() - 2.0,
+                    self._cache_h - head_pivot.y() + 8.0,
+                )
+                paint_head_accessories(
+                    painter,
+                    other_head,
+                    head_top_y=-self._cache_h * 0.81,
+                    head_w=self._cache_w,
+                    t=pose.time_sec,
+                    side_profile=True,
+                )
+            painter.restore()
+        painter.restore()
+
+    def paint_rig(
+        self,
+        painter: QPainter,
+        pose: RenderPose,
+        sr: QRectF,
+        accessory: AccessoryId = AccessoryId.NONE,
+        accessories: Sequence[AccessoryId] = (),
+        facing_left: bool = False,
+        mouth_open: bool = False,
+        blink_amount: float = 0.0,
+    ) -> None:
+        """Render complete hierarchical 9-bone rig inside sprite rect `sr`."""
+        if not self.ready:
+            return
+
+        active_accs: List[AccessoryId] = []
+        seen = set()
+        for a in (*accessories, accessory):
+            if a != AccessoryId.NONE and a not in seen:
+                seen.add(a)
+                active_accs.append(a)
+
+        torso_part = self._parts["torso"]
+        torso_pivot = torso_part.pivot_canvas
+
+        curr_key = pose.curr_mood.value
+        if pose.curr_mood == PetMood.IDLE and mouth_open and blink_amount < 0.65:
+            curr_key = "talk"
+        elif pose.curr_mood == PetMood.IDLE and blink_amount >= 0.65:
+            curr_key = "blink"
+        curr_head = self._resolve_head(curr_key)
+        prev_head = self._resolve_head(pose.prev_mood.value) if pose.blend < 0.99 and pose.prev_mood != pose.curr_mood else None
+
+        pivot_x = sr.center().x() + pose.offset_x * (sr.width() / 280.0)
+        pivot_y = sr.bottom() + pose.offset_y * (sr.height() / 350.0)
+
+        painter.save()
+        painter.translate(pivot_x, pivot_y)
+        # Screen-space pendulum tilt applied cleanly BEFORE horizontal flip so facing_left never reverses inertia!
+        painter.rotate(pose.rotation_deg)
+
+        twirl = pose.twirl_scale_x
+        if abs(twirl) < 0.14:
+            twirl = 0.14 if twirl >= 0.0 else -0.14
+        sx_sign = (-1.0 if facing_left else 1.0) * twirl
+        turn_sx = 1.0 - 0.34 * math.sin(max(0.0, min(1.0, pose.walk_side_blend)) * math.pi)
+        painter.scale(
+            pose.scale_x * sx_sign * turn_sx * (sr.width() / self._cache_w),
+            pose.scale_y * (sr.height() / self._cache_h),
+        )
+        painter.translate(-self._cache_w * 0.5, -self._cache_h)
+
+        upper_dy = pose.body_dy * 2.0
+        if self.has_side_rig and pose.walk_side_blend >= 0.45:
+            prev_k = pose.prev_mood.value if pose.blend < 0.99 and pose.prev_mood != pose.curr_mood else None
+            self._paint_side_layers(painter, pose, active_accs, curr_key, prev_k, upper_dy)
+            painter.restore()
+            return
+
+        zero_pt = QPointF(0.0, 0.0)
+        show_homu = ((AccessoryId.HOMU_PLUSH in active_accs) or pose.is_hugging_homu) and pose.allow_homu
+
+        # 1. Back Pass — Twin-tails rendered as children of upper_body -> head so they lock onto head rotation!
+        if curr_head is not None:
+            head_pivot = curr_head.pivot_canvas
+            painter.save()
+            painter.translate(torso_pivot.x(), torso_pivot.y() + upper_dy)
+            if abs(pose.torso_rot_deg) > 1e-3:
+                painter.rotate(pose.torso_rot_deg)
+            painter.translate(
+                head_pivot.x() - torso_pivot.x() + pose.head_dx * 2.0,
+                head_pivot.y() - torso_pivot.y() + pose.head_dy * 2.0,
+            )
+            if abs(pose.head_rot_deg) > 1e-3:
+                painter.rotate(pose.head_rot_deg)
+            self._draw_rel(painter, "tail_left", head_pivot, deg=pose.tail_left_deg)
+            self._draw_rel(painter, "tail_right", head_pivot, deg=pose.tail_right_deg)
+            painter.restore()
+
+        # 2. Coat-tails behind legs (moves subtly with waist)
+        self._draw_rel(painter, "skirt_back", zero_pt, deg=pose.skirt_rot_deg, dy=upper_dy * 0.65)
+
+        # 3. Grounded articulated legs (independent of breathing bob; knee lift & foreshortening)
+        self._draw_rel(painter, "leg_left", zero_pt, deg=pose.leg_left_deg, dy=pose.leg_left_dy * 2.0, sy=pose.leg_left_sy)
+        self._draw_rel(painter, "leg_right", zero_pt, deg=pose.leg_right_deg, dy=pose.leg_right_dy * 2.0, sy=pose.leg_right_sy)
+
+        # 4. Upper-Body Tree: Torso -> Arms (+ cradled HOMU plushie) -> Head + Stackable Head Accessories
+        painter.save()
+        painter.translate(torso_pivot.x(), torso_pivot.y() + upper_dy)
+        if abs(pose.torso_rot_deg) > 1e-3:
+            painter.rotate(pose.torso_rot_deg)
+
+        painter.drawPixmap(QPointF(-torso_part.pivot_local.x(), -torso_part.pivot_local.y()), torso_part.pixmap)
+
+        if show_homu:
+            self._draw_rel(painter, "arm_right", torso_pivot, deg=pose.arm_right_deg, dx=pose.arm_right_dx * 2.0, dy=pose.arm_right_dy * 2.0)
+        else:
+            self._draw_rel(painter, "arm_left", torso_pivot, deg=pose.arm_left_deg, dx=pose.arm_left_dx * 2.0, dy=pose.arm_left_dy * 2.0)
+            self._draw_rel(painter, "arm_right", torso_pivot, deg=pose.arm_right_deg, dx=pose.arm_right_dx * 2.0, dy=pose.arm_right_dy * 2.0)
+
+        if curr_head is not None:
+            head_pivot = curr_head.pivot_canvas
+            painter.save()
+            painter.translate(
+                head_pivot.x() - torso_pivot.x() + pose.head_dx * 2.0,
+                head_pivot.y() - torso_pivot.y() + pose.head_dy * 2.0,
+            )
+            if abs(pose.head_rot_deg) > 1e-3:
+                painter.rotate(pose.head_rot_deg)
+            dst_pos = QPointF(-curr_head.pivot_local.x(), -curr_head.pivot_local.y())
+            if prev_head is not None:
+                painter.setOpacity(1.0)
+                painter.drawPixmap(QPointF(-prev_head.pivot_local.x(), -prev_head.pivot_local.y()), prev_head.pixmap)
+                painter.setOpacity(max(0.0, min(1.0, pose.blend)))
+                painter.drawPixmap(dst_pos, curr_head.pixmap)
+            else:
+                painter.setOpacity(1.0)
+                painter.drawPixmap(dst_pos, curr_head.pixmap)
+            painter.setOpacity(1.0)
+
+            head_only = [a for a in active_accs if a not in (AccessoryId.NONE, AccessoryId.HOMU_PLUSH)]
+            if head_only:
+                painter.translate(
+                    self._cache_w * 0.5 - head_pivot.x(),
+                    self._cache_h - head_pivot.y(),
+                )
+                paint_head_accessories(
+                    painter,
+                    head_only,
+                    head_top_y=-self._cache_h * 0.81,
+                    head_w=self._cache_w,
+                    t=pose.time_sec,
+                    side_profile=False,
+                )
+            painter.restore()
+
+        if show_homu:
+            # Draw HOMU + hugging left arm after head so rabbit ears & cheeks tuck warmly beside Luna's cheek (matching Image 2)
+            self._draw_homu_plush(painter, 68.0, -34.0, pose, side=False)
+            self._draw_rel(painter, "arm_left", torso_pivot, deg=pose.arm_left_deg, dx=pose.arm_left_dx * 2.0, dy=pose.arm_left_dy * 2.0)
+
+        painter.restore()
+        painter.restore()

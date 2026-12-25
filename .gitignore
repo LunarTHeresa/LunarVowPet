@@ -1,17 +1,39 @@
-node_modules/
-release/
-artifacts/
-generated_images/
-upload/
-.library-upload-tmp/
-verify-merge*/
+# Python & Build Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.spec
+build/
+dist/
+.venv_build/
 *.log
-.env
-.env.*
-!.env.example
-settings.json
-secrets.json
-*.pem
-*.p12
-*.key
+*.tmp
 
+# Local user state, settings, API keys, and cached TTS files
+data/
+
+# Local offline asset generation / modelscope scripts
+scripts/
+
+# Local personal launcher batch files
+启动月下誓约.bat
+debug_launch.bat
+
+# Intermediate & unused design/reference assets
+assets/candidates/
+assets/raw/
+assets/refs/
+assets/sprites/_base_*.png
+assets/sprites/_pose_*.png
+assets/sprites/_native_meta.json
+assets/sprites/contact_sheet.png
+assets/sprites/live_desktop_qa.png
+assets/sprites/side_walk.png
+assets/voice/ref_lunar_vow.wav
+assets/voice/ref_lunar_vow_clean.wav
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,424 @@
+{
+  "character": "月下誓约·予爱以心",
+  "model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+  "ref_text": "我很喜欢这件衣服，它承载着我们珍贵的回忆。",
+  "count": 52,
+  "lines": [
+    {
+      "id": "official_memory",
+      "category": "official",
+      "mood": "happy",
+      "text": "我很喜欢这件衣服，它承载着我们珍贵的回忆。",
+      "file": "official_memory.wav",
+      "duration": 5.05
+    },
+    {
+      "id": "greet_hello",
+      "category": "greeting",
+      "mood": "idle",
+      "text": "找到你了，人类，这一次我绝对不会再放手了！",
+      "file": "greet_hello.wav",
+      "duration": 4.22
+    },
+    {
+      "id": "greet_morning",
+      "category": "greeting",
+      "mood": "happy",
+      "text": "早安，人类，新的一天也要一直陪在我身边哦。",
+      "file": "greet_morning.wav",
+      "duration": 4.52
+    },
+    {
+      "id": "greet_night",
+      "category": "greeting",
+      "mood": "idle",
+      "text": "虽然已经不会再被阳光灼伤，但我果然还是更喜欢夜晚。",
+      "file": "greet_night.wav",
+      "duration": 4.56
+    },
+    {
+      "id": "greet_midnight",
+      "category": "greeting",
+      "mood": "yandere",
+      "text": "都这么晚了还不睡觉，我只好把你锁在怀里了哦。",
+      "file": "greet_midnight.wav",
+      "duration": 3.81
+    },
+    {
+      "id": "greet_christmas",
+      "category": "greeting",
+      "mood": "happy",
+      "text": "平安夜快乐，人类。今晚的月光和我都只属于你一个人。",
+      "file": "greet_christmas.wav",
+      "duration": 4.92
+    },
+    {
+      "id": "pat_1",
+      "category": "pat",
+      "mood": "pat",
+      "text": "你的手好温暖呀，可以再多摸摸我的头吗？",
+      "file": "pat_1.wav",
+      "duration": 3.47
+    },
+    {
+      "id": "pat_2",
+      "category": "pat",
+      "mood": "pat",
+      "text": "被你这样温柔地摸头，感觉连心跳都变快了呢。",
+      "file": "pat_2.wav",
+      "duration": 3.97
+    },
+    {
+      "id": "pat_3",
+      "category": "pat",
+      "mood": "shy",
+      "text": "你看着我的眼睛时，心跳会加速吗？我可是会哦。",
+      "file": "pat_3.wav",
+      "duration": 4.75
+    },
+    {
+      "id": "poke_1",
+      "category": "poke",
+      "mood": "happy",
+      "text": "怎么啦人类，是突然想听我说话了吗？",
+      "file": "poke_1.wav",
+      "duration": 2.92
+    },
+    {
+      "id": "poke_2",
+      "category": "poke",
+      "mood": "shy",
+      "text": "不许一直盯着我戳啦，人家会害羞的哦。",
+      "file": "poke_2.wav",
+      "duration": 3.24
+    },
+    {
+      "id": "poke_3",
+      "category": "poke",
+      "mood": "pout",
+      "text": "真是的，再这样捉弄我的话，今天就不理你了哦。",
+      "file": "poke_3.wav",
+      "duration": 4.34
+    },
+    {
+      "id": "poke_4",
+      "category": "poke",
+      "mood": "yandere",
+      "text": "人类的胆子越来越大了呢，看来需要一点小惩罚了。",
+      "file": "poke_4.wav",
+      "duration": 4.21
+    },
+    {
+      "id": "drag_1",
+      "category": "drag",
+      "mood": "drag",
+      "text": "怎么突然把我拎起来了呀，快放我下来啦！",
+      "file": "drag_1.wav",
+      "duration": 3.2
+    },
+    {
+      "id": "drag_2",
+      "category": "drag",
+      "mood": "drag",
+      "text": "哎呀，裙子都要被风吹起来了，不许乱看！",
+      "file": "drag_2.wav",
+      "duration": 4.21
+    },
+    {
+      "id": "drop_1",
+      "category": "drag",
+      "mood": "shy",
+      "text": "真是的，下次想抱我的话，直接说就好了嘛。",
+      "file": "drop_1.wav",
+      "duration": 3.88
+    },
+    {
+      "id": "yandere_1",
+      "category": "yandere",
+      "mood": "yandere",
+      "text": "人类，说好的此生永不分离哦，绝对不可以食言。",
+      "file": "yandere_1.wav",
+      "duration": 5.19
+    },
+    {
+      "id": "yandere_2",
+      "category": "yandere",
+      "mood": "yandere",
+      "text": "链锯已经预热好了，谁敢把你从我身边抢走呢？",
+      "file": "yandere_2.wav",
+      "duration": 4.27
+    },
+    {
+      "id": "yandere_3",
+      "category": "yandere",
+      "mood": "yandere",
+      "text": "于此约定，直到时间的尽头，你都只能看着我。",
+      "file": "yandere_3.wav",
+      "duration": 4.42
+    },
+    {
+      "id": "idle_lonely",
+      "category": "idle",
+      "mood": "pout",
+      "text": "你知道吗，吸血鬼如果太寂寞，可是会生病的哦。",
+      "file": "idle_lonely.wav",
+      "duration": 4.62
+    },
+    {
+      "id": "idle_cook",
+      "category": "idle",
+      "mood": "shy",
+      "text": "我想学着做饭给你吃，可每次都失败，做饭好难啊。",
+      "file": "idle_cook.wav",
+      "duration": 4.46
+    },
+    {
+      "id": "idle_sleepy",
+      "category": "idle",
+      "mood": "sleepy",
+      "text": "稍微有点困了呢，能借你的肩膀靠一会儿吗？",
+      "file": "idle_sleepy.wav",
+      "duration": 3.89
+    },
+    {
+      "id": "app_video",
+      "category": "app",
+      "mood": "pout",
+      "text": "人类，又在偷偷看视频摸鱼了吗？分我一点注意力嘛。",
+      "file": "app_video.wav",
+      "duration": 4.73
+    },
+    {
+      "id": "app_code",
+      "category": "app",
+      "mood": "happy",
+      "text": "认真工作的人类很帅气呢，我会在这里安静陪着你的。",
+      "file": "app_code.wav",
+      "duration": 4.26
+    },
+    {
+      "id": "app_game",
+      "category": "app",
+      "mood": "yandere",
+      "text": "居然在玩别的游戏，难道里面有比我更可爱的女孩子吗？",
+      "file": "app_game.wav",
+      "duration": 4.86
+    },
+    {
+      "id": "app_cpu",
+      "category": "app",
+      "mood": "idle",
+      "text": "你的终端好像快发烧了，要不要稍微休息一下？",
+      "file": "app_cpu.wav",
+      "duration": 3.58
+    },
+    {
+      "id": "focus_start",
+      "category": "focus",
+      "mood": "idle",
+      "text": "誓约专注开始！我会乖乖守着你，不准偷偷分心哦。",
+      "file": "focus_start.wav",
+      "duration": 5.11
+    },
+    {
+      "id": "focus_catch",
+      "category": "focus",
+      "mood": "yandere",
+      "text": "抓住你了！明明答应我要专心的，想尝尝链锯的滋味吗？",
+      "file": "focus_catch.wav",
+      "duration": 4.58
+    },
+    {
+      "id": "focus_done",
+      "category": "focus",
+      "mood": "happy",
+      "text": "太棒了人类！作为奖励，今天允许你一直牵着我的手。",
+      "file": "focus_done.wav",
+      "duration": 4.76
+    },
+    {
+      "id": "feed_cake",
+      "category": "feed",
+      "mood": "eat",
+      "text": "是草莓奶油小蛋糕呀！好甜，谢谢人类喂我。",
+      "file": "feed_cake.wav",
+      "duration": 4.2
+    },
+    {
+      "id": "feed_macaron",
+      "category": "feed",
+      "mood": "eat",
+      "text": "红丝绒马卡龙，要一口一口慢慢和人类分享才行呢。",
+      "file": "feed_macaron.wav",
+      "duration": 4.88
+    },
+    {
+      "id": "feed_tomato",
+      "category": "feed",
+      "mood": "eat",
+      "text": "冰冰凉凉的番茄汁，刚好补充能量，人类真贴心。",
+      "file": "feed_tomato.wav",
+      "duration": 5.48
+    },
+    {
+      "id": "feed_tea",
+      "category": "feed",
+      "mood": "eat",
+      "text": "热乎乎的绯红玫瑰红茶，喝完心里暖暖的，谢谢人类。",
+      "file": "feed_tea.wav",
+      "duration": 5.18
+    },
+    {
+      "id": "acc_santa",
+      "category": "dress",
+      "mood": "happy",
+      "text": "戴上星月光环啦，人类觉得今天的月下可爱吗？",
+      "file": "acc_santa.wav",
+      "duration": 3.8
+    },
+    {
+      "id": "acc_wear",
+      "category": "dress",
+      "mood": "happy",
+      "text": "新头饰好精致呀，我要一直戴着给你看。",
+      "file": "acc_wear.wav",
+      "duration": 3.4
+    },
+    {
+      "id": "acc_remove",
+      "category": "dress",
+      "mood": "idle",
+      "text": "好啦，摘下来恢复原本的样子啦，这样更顺眼吗？",
+      "file": "acc_remove.wav",
+      "duration": 4.4
+    },
+    {
+      "id": "action_perch",
+      "category": "action",
+      "mood": "sit",
+      "text": "找到舒服的窗口啦，我就坐在这里晃着腿陪你哦。",
+      "file": "action_perch.wav",
+      "duration": 4.14
+    },
+    {
+      "id": "action_peek",
+      "category": "action",
+      "mood": "shy",
+      "text": "悄悄看一眼，月下正在屏幕边边观察人类呢。",
+      "file": "action_peek.wav",
+      "duration": 4.27
+    },
+    {
+      "id": "action_peek_found",
+      "category": "action",
+      "mood": "shy",
+      "text": "哎呀，被人类发现我在偷偷看你啦！",
+      "file": "action_peek_found.wav",
+      "duration": 3.26
+    },
+    {
+      "id": "action_patrol",
+      "category": "action",
+      "mood": "happy",
+      "text": "好耶，我要沿着任务栏一蹦一跳去散步啦！",
+      "file": "action_patrol.wav",
+      "duration": 3.62
+    },
+    {
+      "id": "toy_start",
+      "category": "toy",
+      "mood": "happy",
+      "text": "发光的小蝴蝶呀，移动鼠标，月下来抓给你看。",
+      "file": "toy_start.wav",
+      "duration": 4.65
+    },
+    {
+      "id": "toy_catch",
+      "category": "toy",
+      "mood": "happy",
+      "text": "抓到蝴蝶啦，人类快夸夸我，我的反应很快吧？",
+      "file": "toy_catch.wav",
+      "duration": 4.43
+    },
+    {
+      "id": "alarm_ring",
+      "category": "care",
+      "mood": "happy",
+      "text": "人类，你定好的提醒时间到啦，记得快去处理哦。",
+      "file": "alarm_ring.wav",
+      "duration": 4.13
+    },
+    {
+      "id": "water_remind",
+      "category": "care",
+      "mood": "pat",
+      "text": "人类，坐太久了记得喝口水，起来活动一下肩膀哦。",
+      "file": "water_remind.wav",
+      "duration": 4.8
+    },
+    {
+      "id": "hourly_chime",
+      "category": "care",
+      "mood": "idle",
+      "text": "整点啦，人类辛苦了，记得稍微休息一下眼睛哦。",
+      "file": "hourly_chime.wav",
+      "duration": 4.48
+    },
+    {
+      "id": "level_up",
+      "category": "bond",
+      "mood": "happy",
+      "text": "好感度升级啦，人类，我们之间的羁绊又更深一步了哦。",
+      "file": "level_up.wav",
+      "duration": 4.87
+    },
+    {
+      "id": "chat_confused",
+      "category": "chat",
+      "mood": "shy",
+      "text": "奇怪，人类怎么突然一脸疑惑，是我刚才说得太快了吗？",
+      "file": "chat_confused.wav",
+      "duration": 5.63
+    },
+    {
+      "id": "chat_praise",
+      "category": "chat",
+      "mood": "happy",
+      "text": "能被人类这样夸奖我很开心，不过你的视线也只能属于我哦。",
+      "file": "chat_praise.wav",
+      "duration": 5.27
+    },
+    {
+      "id": "chat_tired",
+      "category": "chat",
+      "mood": "pat",
+      "text": "辛苦啦，人类。把屏幕交给我，靠过来稍微休息一会儿吧。",
+      "file": "chat_tired.wav",
+      "duration": 5.19
+    },
+    {
+      "id": "chat_love",
+      "category": "chat",
+      "mood": "shy",
+      "text": "突然说这种话太犯规啦！我可是会当真，一辈子缠着你的。",
+      "file": "chat_love.wav",
+      "duration": 4.72
+    },
+    {
+      "id": "chat_general_1",
+      "category": "chat",
+      "mood": "happy",
+      "text": "只要人类愿意和我说话，不管什么话题我都喜欢听哦。",
+      "file": "chat_general_1.wav",
+      "duration": 4.05
+    },
+    {
+      "id": "chat_general_2",
+      "category": "chat",
+      "mood": "idle",
+      "text": "我在认真听着呢，人类还有什么想告诉我的吗？",
+      "file": "chat_general_2.wav",
+      "duration": 3.62
+    }
+  ]
+}

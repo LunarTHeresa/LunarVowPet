@@ -1,0 +1,1455 @@
+"""Frameless transparent PyQt6 PetWindow with accessories, window-perch, edge-peek, and adaptive FPS."""
+
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+import random
+import time
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
+
+import win32gui
+from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
+from PyQt6.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter, QPen, QRadialGradient
+from PyQt6.QtWidgets import QWidget
+
+from core.models import AccessoryId, FocusState, PerfMode, PetMood
+from engine.accessories import paint_head_accessories
+from engine.animator import PetAnimator
+from engine.audio_engine import AudioEngine
+from engine.rig_renderer import ChibiRigRenderer
+from engine.sprite_bank import SpriteBank
+from engine.vfx import VfxEngine
+from services.window_watcher import get_idle_seconds, list_real_user_windows
+from ui.theme import ACCENT_CRIMSON, ACCENT_GOLD, BG_DARK_TOP, TEXT_PRIMARY, disable_win11_dwm_frame, enforce_fixed_widget_size
+
+if TYPE_CHECKING:
+    from ui.ball_window import DesktopBallWindow, DesktopButterflyWindow
+
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
+_KEY_SCAN_CODES = (0x20, 0x0D, *range(0x30, 0x5B))
+
+
+class PetWindow(QWidget):
+    """Hardware-blitted frameless transparent companion stage."""
+
+    def __init__(
+        self,
+        sprites: SpriteBank,
+        animator: PetAnimator,
+        vfx: VfxEngine,
+        audio: AudioEngine,
+        on_headpat: Callable[[], None],
+        on_poke: Callable[[int], None],
+        on_drag_start: Callable[[], None],
+        on_drag_end: Callable[[], None],
+        on_right_click: Callable[[QPointF], None],
+        on_open_bond: Callable[[], None],
+        on_anchor_moved: Callable[[int, int], None],
+        on_peek_return: Optional[Callable[[], None]] = None,
+        on_perched: Optional[Callable[[], None]] = None,
+        on_scale_changed: Optional[Callable[[float], None]] = None,
+        on_toy_caught: Optional[Callable[[], None]] = None,
+        on_double_click: Optional[Callable[[], None]] = None,
+        on_edge_peeked: Optional[Callable[[], None]] = None,
+        on_ball_juggled: Optional[Callable[[int], None]] = None,
+        on_ball_dropped: Optional[Callable[[int], None]] = None,
+    ) -> None:
+        super().__init__(None)
+        self._sprites = sprites
+        self._animator = animator
+        self._vfx = vfx
+        self._audio = audio
+
+        self._on_headpat = on_headpat
+        self._on_poke = on_poke
+        self._on_drag_start = on_drag_start
+        self._on_drag_end = on_drag_end
+        self._on_right_click = on_right_click
+        self._on_open_bond = on_open_bond
+        self._on_anchor_moved = on_anchor_moved
+        self._on_peek_return = on_peek_return
+        self._on_perched = on_perched
+        self._on_scale_changed = on_scale_changed
+        self._on_toy_caught = on_toy_caught
+        self._on_double_click = on_double_click
+        self._on_edge_peeked = on_edge_peeked
+        self._on_ball_juggled = on_ball_juggled
+        self._on_ball_dropped = on_ball_dropped
+
+        self._scale = 1.0
+        self._target_w = 410
+        self._target_h = 470
+        self._rig = ChibiRigRenderer()
+        self._perf_mode = PerfMode.AUTO
+        self._always_on_top = True
+        self._patrol_enabled = False
+        self._patrol_dir = -1
+        self._patrol_next_ts = time.time() + 18.0
+        self._patrol_until = 0.0
+        self._patrol_vel_smooth = 0.0
+        self._accessory = AccessoryId.NONE
+        self._accessories: List[AccessoryId] = []
+        self._facing_left = False
+        self._gravity_enabled = True
+        self._typing_react_enabled = True
+        self._edge_peek_enabled = True
+        self._window_perch_enabled = True
+        self._perch_hwnd: Optional[int] = None
+        self._perch_rel_x = 0.0
+        self._perch_check_tick = 0
+        self._cursor_zone = ""
+        self._click_through_lock = False
+        self._toy_mode = False
+        self._toy_grace_until = 0.0
+        self._edge_peek_grace_until = 0.0
+        self._edge_peek_side = "right"
+        self._edge_peek_geo = None
+        self._butterfly: Optional["DesktopButterflyWindow"] = None
+        self._ball: Optional["DesktopBallWindow"] = None
+        self._ball_rally = 0
+        self._ball_rest_handled = False
+        self._last_dance_flip_ts = 0.0
+        self._next_idle_action_ts = time.time() + random.uniform(22.0, 34.0)
+        self._look_flip_at = 0.0
+        self._talk_open_until = 0.0
+        self._last_zzz_ts = 0.0
+
+        self._bond_level = 1
+        self._bond_title = "初遇月影"
+        self._bond_xp = 20
+        self._focus = FocusState()
+
+        self._hovered = False
+        self._hover_alpha = 0.0
+        self._click_through = False
+        self._drag_active = False
+        self._drag_moved = False
+        self._drag_press_global = QPointF()
+        self._drag_last_global = QPointF()
+        self._drag_last_ts = time.perf_counter()
+        self._drag_vx = 0.0
+        self._drag_vy = 0.0
+        self._physics_active = False
+        self._physics_reason = ""
+        self._vel_x = 0.0
+        self._vel_y = 0.0
+        self._pos_fx = 0.0
+        self._pos_fy = 0.0
+        self._chase_moving = False
+        self._drag_offset = QPointF()
+        self._snap_target: Optional[tuple[int, int, int, int]] = None
+        self._snap_preview_y: Optional[float] = None
+        self._last_cursor_global = QPointF(-9999, -9999)
+        self._last_hop_emote_ts = 0.0
+        self._last_typing_emote_ts = 0.0
+        self._poll_tick_idx = 0
+        self._scale_hud_until = 0.0
+
+        self._click_timer = QTimer(self)
+        self._click_timer.setSingleShot(True)
+        self._click_timer.setInterval(210)
+        self._click_timer.timeout.connect(self._commit_single_poke)
+
+        self._last_frame_ts = time.perf_counter()
+        self._fps_counter = 0
+        self._fps_window_ts = time.perf_counter()
+        self.current_fps = 24
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
+
+        self._apply_scale(1.0)
+        self._place_initial()
+
+        self._render_timer = QTimer(self)
+        self._render_timer.setInterval(50)
+        self._render_timer.timeout.connect(self._on_frame)
+        self._render_timer.start()
+
+        self._cursor_timer = QTimer(self)
+        self._cursor_timer.setInterval(66)
+        self._cursor_timer.timeout.connect(self._poll_cursor_and_hit_test)
+        self._cursor_timer.start()
+
+    def _apply_scale(self, scale: float) -> None:
+        self._scale = max(0.50, min(2.00, float(scale)))
+        self._sprites.rebuild_cache(self._scale)
+        cw = int(round(410 * self._scale))
+        ch = int(round(470 * self._scale))
+        self._target_w = cw
+        self._target_h = ch
+        self.setFixedSize(cw, ch)
+        enforce_fixed_widget_size(self, cw, ch)
+        self._vfx.resize(cw, ch)
+        self._vfx.set_scale(self._scale)
+        self._emit_anchor()
+
+    def _sync_pos_f(self) -> None:
+        self._pos_fx = float(self.x())
+        self._pos_fy = float(self.y())
+
+    def _move_f(self, x: float, y: float) -> None:
+        self._pos_fx = float(x)
+        self._pos_fy = float(y)
+        ix = int(round(self._pos_fx))
+        iy = int(round(self._pos_fy))
+        if ix != self.x() or iy != self.y():
+            self.move(ix, iy)
+
+    def _perch_min_top_y(self, geo) -> int:
+        sr = self._sprite_rect()
+        return int(geo.top() + (sr.bottom() - 14.0 * self._scale) - (sr.top() + 52.0 * self._scale))
+
+    def set_facing_left(self, left: bool) -> None:
+        self._facing_left = bool(left)
+        self.update()
+
+    def set_gravity_enabled(self, enabled: bool) -> None:
+        self._gravity_enabled = bool(enabled)
+
+    def set_typing_react_enabled(self, enabled: bool) -> None:
+        self._typing_react_enabled = bool(enabled)
+
+    def set_edge_peek_enabled(self, enabled: bool) -> None:
+        self._edge_peek_enabled = bool(enabled)
+
+    def set_window_perch_enabled(self, enabled: bool) -> None:
+        self._window_perch_enabled = bool(enabled)
+        if not self._window_perch_enabled:
+            self._perch_hwnd = None
+
+    def set_click_through_lock(self, locked: bool) -> None:
+        self._click_through_lock = bool(locked)
+        if locked:
+            self._hovered = False
+            self._cursor_zone = ""
+            self.unsetCursor()
+            self._set_win32_click_through(True)
+        else:
+            self._set_win32_click_through(False)
+
+    def set_butterfly_window(self, butterfly: Optional["DesktopButterflyWindow"]) -> None:
+        self._butterfly = butterfly
+
+    def set_toy_mode(self, enabled: bool) -> None:
+        self._toy_mode = bool(enabled)
+        self._chase_moving = False
+        if not enabled:
+            self._vfx.set_butterfly_toy(False)
+            if self._butterfly is not None:
+                self._butterfly.stop()
+        else:
+            if self.is_dancing:
+                self.set_dance_mode(False)
+            self._perch_hwnd = None
+            self._animator.clear_special_states()
+            self._vfx.clear_blood_moon()
+            self._vfx.set_dance_mode(False)
+            self._vfx.set_butterfly_toy(False)
+            self._toy_grace_until = time.time() + 0.65
+            self._animator.set_mood(PetMood.HAPPY, hold_sec=3.5, force=True)
+            if self._butterfly is not None:
+                self._butterfly.start()
+
+    @property
+    def is_toy_mode(self) -> bool:
+        return self._toy_mode
+
+    def set_ball_window(self, ball: Optional["DesktopBallWindow"]) -> None:
+        self._ball = ball
+        self._ball_rally = 0
+        self._ball_rest_handled = False
+        self._chase_moving = False
+
+    def set_dance_mode(self, active: bool) -> None:
+        self._perch_hwnd = None
+        self._animator.set_dance_mode(active)
+        self._vfx.set_dance_mode(active)
+        self._last_dance_flip_ts = time.time()
+
+    @property
+    def is_dancing(self) -> bool:
+        return self._animator.is_dancing
+
+    def trigger_wave(self, duration_sec: float = 2.8) -> None:
+        self._perch_hwnd = None
+        self._vfx.clear_action_fx()
+        self._next_idle_action_ts = time.time() + random.uniform(22.0, 34.0)
+        self._animator.trigger_wave(duration_sec)
+        self.spawn_emote("♪")
+
+    def trigger_twirl(self, duration_sec: float = 1.5) -> None:
+        self._perch_hwnd = None
+        self._vfx.clear_action_fx()
+        self._next_idle_action_ts = time.time() + random.uniform(22.0, 34.0)
+        self._animator.trigger_twirl(duration_sec)
+        self.spawn_emote("✨")
+
+    def trigger_stretch(self, duration_sec: float = 2.6) -> None:
+        self._perch_hwnd = None
+        self._vfx.clear_action_fx()
+        self._next_idle_action_ts = time.time() + random.uniform(22.0, 34.0)
+        self._animator.trigger_stretch(duration_sec)
+        self.spawn_emote("✨")
+
+    def trigger_waltz(self, duration_sec: float = 6.5) -> None:
+        self._perch_hwnd = None
+        self._vfx.clear_action_fx()
+        self._next_idle_action_ts = time.time() + random.uniform(22.0, 34.0)
+        self._animator.trigger_waltz(duration_sec)
+        sr = self._sprite_rect()
+        self._vfx.trigger_waltz_petals(sr.center().x(), sr.center().y(), duration_sec)
+
+    def trigger_hug_homu(self, duration_sec: float = 5.5) -> None:
+        self._perch_hwnd = None
+        self._vfx.clear_action_fx()
+        self._next_idle_action_ts = time.time() + random.uniform(22.0, 34.0)
+        self._animator.trigger_hug_homu(duration_sec)
+        sr = self._sprite_rect()
+        self._vfx.trigger_homu_crescent(sr.center().x(), sr.center().y(), duration_sec)
+
+    def set_scale(self, scale: float) -> None:
+        old_bottom = self.y() + self.height()
+        old_cx = self.x() + self.width() / 2.0
+        self._apply_scale(scale)
+        self.move(int(old_cx - self.width() / 2.0), int(old_bottom - self.height()))
+        self._clamp_to_screen()
+        self._emit_anchor()
+
+    def set_always_on_top(self, on_top: bool) -> None:
+        if self._always_on_top == on_top:
+            return
+        self._always_on_top = on_top
+        flags = (
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        if on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        was_visible = self.isVisible()
+        self.setWindowFlags(flags)
+        if was_visible:
+            self.show()
+            disable_win11_dwm_frame(self)
+
+    def set_perf_mode(self, mode: PerfMode) -> None:
+        self._perf_mode = mode
+        self._vfx.set_perf_mode(mode)
+
+    def set_patrol_enabled(self, enabled: bool) -> None:
+        enabled_b = bool(enabled)
+        if enabled_b and not self._patrol_enabled:
+            self._patrol_next_ts = time.time() + 1.0
+            self._patrol_until = 0.0
+        elif not enabled_b:
+            self._patrol_until = 0.0
+        self._patrol_enabled = enabled_b
+
+    def set_accessories(self, accs: Sequence[AccessoryId]) -> None:
+        cleaned: List[AccessoryId] = []
+        seen = set()
+        for a in accs:
+            if a != AccessoryId.NONE and a not in seen:
+                seen.add(a)
+                cleaned.append(a)
+        self._accessories = cleaned
+        self._accessory = cleaned[0] if cleaned else AccessoryId.NONE
+        self._animator.set_holding_homu(AccessoryId.HOMU_PLUSH in self._accessories)
+        self.update()
+        self._emit_anchor()
+
+    def set_accessory(self, acc: AccessoryId) -> None:
+        self.set_accessories([acc] if acc != AccessoryId.NONE else [])
+
+    def set_hud_info(self, level: int, title: str, xp: int, focus: FocusState) -> None:
+        self._bond_level = level
+        self._bond_title = title
+        self._bond_xp = xp
+        self._focus = focus
+
+    def _place_initial(self) -> None:
+        screen = QGuiApplication.primaryScreen()
+        if not screen:
+            self.move(1200, 380)
+            self._sync_pos_f()
+            return
+        geo = screen.availableGeometry()
+        x = geo.right() - self.width() - 28
+        y = geo.bottom() - self.height() - 4
+        self.move(x, y)
+        self._sync_pos_f()
+
+    def summon_to_center(self) -> None:
+        self._perch_hwnd = None
+        self._animator.set_perching(False)
+        self._animator.set_edge_peeking(False)
+        screen = QGuiApplication.primaryScreen()
+        if not screen:
+            return
+        geo = screen.availableGeometry()
+        self.move(int(geo.center().x() - self.width() / 2), int(geo.center().y() - self.height() / 2))
+        self._sync_pos_f()
+        self._emit_anchor()
+        self.show()
+        self.raise_()
+
+    def perch_on_foreground_window(self) -> bool:
+        """Sit Luna cleanly on the title bar of a visible non-maximized user desktop window."""
+        my_pid = os.getpid()
+        chosen_rect = None
+        prim = QGuiApplication.primaryScreen()
+        for hwnd, _proc, _title, (l, t, r, b) in list_real_user_windows(exclude_pid=my_pid):
+            scr = QGuiApplication.screenAt(QPoint((l + r) // 2, t)) or prim
+            min_t = self._perch_min_top_y(scr.availableGeometry()) if scr else 160
+            if (r - l) >= 360 and (b - t) >= 240 and t >= min_t:
+                chosen_rect = (hwnd, l, t, r, b)
+                break
+
+        if chosen_rect is None:
+            return False
+
+        if self._toy_mode:
+            self.set_toy_mode(False)
+        if self.is_dancing:
+            self.set_dance_mode(False)
+        self._animator.set_edge_peeking(False)
+
+        hwnd_p, l, t, r, _b = chosen_rect
+        sr = self._sprite_rect()
+        target_x = int(r - self.width() * 0.72)
+        target_y = int(t - sr.bottom() + 14.0 * self._scale)
+        self.move(target_x, target_y)
+        self._clamp_to_screen()
+        self._perch_hwnd = hwnd_p
+        self._perch_rel_x = float(self.x() - l)
+        self._animator.set_perching(True)
+        self._vfx.spawn_emote("♪", sr.center().x() + 62.0 * self._scale, sr.top() + 62.0 * self._scale)
+        self._emit_anchor()
+        return True
+
+    def trigger_edge_peek(self, side: Optional[str] = None) -> None:
+        """Slide Luna cleanly to an outer screen edge and peek playfully without crossing mixed-DPI monitors."""
+        screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+        if not screen:
+            return
+        if self._toy_mode:
+            self.set_toy_mode(False)
+        if self.is_dancing:
+            self.set_dance_mode(False)
+        self._perch_hwnd = None
+        self._vfx.clear_action_fx()
+        self._next_idle_action_ts = time.time() + random.uniform(22.0, 34.0)
+        geo = screen.availableGeometry()
+        self._edge_peek_geo = geo
+        if side is None:
+            cy = int(geo.center().y())
+            has_right_mon = QGuiApplication.screenAt(QPoint(geo.right() + 24, cy)) is not None
+            has_left_mon = QGuiApplication.screenAt(QPoint(geo.left() - 24, cy)) is not None
+            side = "right" if not has_right_mon else ("left" if not has_left_mon else "right")
+        self._edge_peek_side = side
+        self._edge_peek_grace_until = time.time() + 1.4
+        sr = self._sprite_rect()
+        if side == "left":
+            self._facing_left = True
+            target_x = int(geo.left() - self.width() * 0.56)
+            emote_dx = 48.0 * self._scale
+        else:
+            self._facing_left = False
+            target_x = int(geo.right() - self.width() * 0.44)
+            emote_dx = -48.0 * self._scale
+        self.move(target_x, int(geo.center().y() - self.height() * 0.35))
+        self._sync_pos_f()
+        self._animator.set_edge_peeking(True, side=side)
+        self._vfx.spawn_emote("！？", sr.center().x() + emote_dx, sr.top() + 45.0 * self._scale, life=2.8)
+        self._emit_anchor()
+
+    def trigger_eat(self, snack_kind: str) -> None:
+        self._vfx.clear_action_fx()
+        self._next_idle_action_ts = time.time() + random.uniform(22.0, 34.0)
+        self._animator.trigger_eat(3.2)
+        sr = self._sprite_rect()
+        front_dx = -16.0 if self._facing_left else 16.0
+        self._vfx.spawn_snack(
+            snack_kind,
+            sr.center().x() + front_dx * self._scale,
+            sr.bottom() - 142.0 * self._scale,
+            life=3.2,
+        )
+
+    @staticmethod
+    def _has_diff_dpi_neighbor(screen, probe_x: int, probe_y: int) -> bool:
+        other = QGuiApplication.screenAt(QPoint(int(probe_x), int(probe_y)))
+        if other is None or other == screen:
+            return False
+        return abs(other.devicePixelRatio() - screen.devicePixelRatio()) > 0.01
+
+    def _walk_bounds(self, geo) -> tuple[int, int]:
+        """Horizontal widget-X bounds so Luna's visual sprite reaches both screen edges cleanly."""
+        sr = self._sprite_rect()
+        min_x = int(geo.left() - sr.left() + 8)
+        max_x = int(geo.right() - sr.right() - 8)
+        scr = QGuiApplication.screenAt(geo.center()) or QGuiApplication.primaryScreen()
+        if scr is not None:
+            cy = int(geo.center().y())
+            if self._has_diff_dpi_neighbor(scr, geo.left() - 24, cy):
+                min_x = max(min_x, int(geo.left()))
+            if self._has_diff_dpi_neighbor(scr, geo.right() + 24, cy):
+                max_x = min(max_x, int(geo.right() - self.width()))
+        if min_x > max_x:
+            cx = int(geo.center().x() - self.width() / 2.0)
+            return cx, cx
+        return min_x, max_x
+
+    def _clamp_to_screen(self) -> None:
+        if self._animator.is_edge_peeking:
+            return
+        screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+        if not screen:
+            return
+        geo = screen.availableGeometry()
+        sr = self._sprite_rect()
+        min_y = int(geo.top() - sr.top() - 52.0 * self._scale)
+        max_y = int(geo.bottom() - self.height() + 8)
+        cy = int(geo.center().y())
+        left_pad = 0 if self._has_diff_dpi_neighbor(screen, geo.left() - 24, cy) else 24
+        right_pad = 0 if self._has_diff_dpi_neighbor(screen, geo.right() + 24, cy) else 24
+        x = max(geo.left() - left_pad, min(geo.right() - self.width() + right_pad, self.x()))
+        y = max(min_y, min(max_y, self.y()))
+        self.move(x, y)
+        self._sync_pos_f()
+
+    def _sprite_rect(self) -> QRectF:
+        sw, sh = self._sprites.sprite_size()
+        sx = (self.width() - sw) / 2.0
+        sy = self.height() - sh - 34.0 * self._scale
+        return QRectF(sx, sy, sw, sh)
+
+    def _pill_rect(self) -> QRectF:
+        pw = min(200.0, max(136.0, self.width() - 12.0))
+        ph = 22.0 if self._scale < 0.72 else 24.0
+        return QRectF((self.width() - pw) / 2.0, self.height() - ph - 6.0, pw, ph)
+
+    def anchor_point_global(self) -> tuple[int, int]:
+        sr = self._sprite_rect()
+        # Snug anchor just above Luna's real hair crown/halo (compensating 768x960 top transparent margin)
+        has_head = any(a not in (AccessoryId.NONE, AccessoryId.HOMU_PLUSH) for a in self._accessories)
+        top_pad = 34.0 * self._scale if has_head else 50.0 * self._scale
+        return int(self.x() + self.width() / 2), int(self.y() + sr.top() + top_pad)
+
+    def anchor_bottom_global(self) -> int:
+        sr = self._sprite_rect()
+        return int(self.y() + sr.bottom())
+
+    def _emit_anchor(self) -> None:
+        cx, top_y = self.anchor_point_global()
+        self._on_anchor_moved(cx, top_y)
+
+    def _is_interactive_at(self, local_pt: QPointF) -> bool:
+        if self._drag_active:
+            return True
+        if self._hover_alpha > 0.25 and self._pill_rect().contains(local_pt):
+            return True
+        sr = self._sprite_rect()
+        if sr.contains(local_pt):
+            offsets = ((0.0, 0.0),)
+            if self._hovered:
+                offsets = ((0.0, 0.0), (6.0, 0.0), (-6.0, 0.0), (0.0, 6.0), (0.0, -6.0))
+            for ox, oy in offsets:
+                px = local_pt.x() + ox
+                py = local_pt.y() + oy
+                if sr.contains(QPointF(px, py)):
+                    nx = (px - sr.left()) / max(1.0, sr.width())
+                    if self._facing_left:
+                        nx = 1.0 - nx
+                    ny = (py - sr.top()) / max(1.0, sr.height())
+                    if self._sprites.is_opaque_at(self._animator.mood, nx, ny):
+                        return True
+        return False
+
+    def _find_snap_window_rect(self) -> Optional[tuple[int, int, int, int]]:
+        """Find top-most visible user desktop window whose titlebar aligns with Luna's feet."""
+        if not self._window_perch_enabled:
+            return None
+        sr = self._sprite_rect()
+        feet_y = float(self.y()) + float(sr.bottom())
+        center_x = float(self.x()) + float(sr.center().x())
+        screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+        min_t = self._perch_min_top_y(screen.availableGeometry()) if screen else 160
+        for hwnd, _proc, _title, (l, t, r, b) in list_real_user_windows(exclude_pid=os.getpid()):
+            if (r - l) >= 240 and (b - t) >= 120 and t >= min_t:
+                if abs(feet_y - t) <= 34.0 and (l + 40.0) <= center_x <= (r - 40.0):
+                    return (hwnd, l, t, r)
+        return None
+
+    def _set_win32_click_through(self, enable: bool) -> None:
+        if enable == self._click_through:
+            return
+        self._click_through = enable
+        try:
+            hwnd = int(self.winId())
+            ex_style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if enable:
+                ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_TRANSPARENT)
+            else:
+                ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style & ~WS_EX_TRANSPARENT)
+        except Exception:
+            pass
+
+    def _poll_typing_rhythm(self) -> None:
+        """Detect count-only typing rhythm via Win32 LSB bit (zero keystroke logging)."""
+        if not self._typing_react_enabled or self._drag_active or self._animator.locked_mood is not None:
+            return
+        try:
+            get_key = ctypes.windll.user32.GetAsyncKeyState
+            hits = 0
+            for vk in _KEY_SCAN_CODES:
+                if get_key(vk) & 0x0001:
+                    hits += 1
+            if hits > 0 and self._animator.mood != PetMood.SLEEPY:
+                self._animator.trigger_typing_pulse()
+                now = time.time()
+                if now - self._last_typing_emote_ts >= 5.0:
+                    self._last_typing_emote_ts = now
+                    sr = self._sprite_rect()
+                    self._vfx.spawn_emote("♪", sr.center().x() + 56.0 * self._scale, sr.top() + 58.0 * self._scale, life=1.4)
+        except Exception:
+            pass
+
+    def _poll_cursor_and_hit_test(self) -> None:
+        if not self.isVisible():
+            return
+        self._poll_tick_idx += 1
+        if self._poll_tick_idx % 2 == 0:
+            self._poll_typing_rhythm()
+
+        gpos = QPointF(QCursor.pos())
+        if gpos != self._last_cursor_global:
+            self._last_cursor_global = gpos
+            head_gx = self.x() + self.width() / 2.0
+            head_gy = self.y() + self.height() * 0.34
+            rx = (gpos.x() - head_gx) / 380.0
+            if self._facing_left:
+                rx = -rx
+            ry = (gpos.y() - head_gy) / 320.0
+            self._animator.set_cursor_parallax(rx, ry)
+
+        if self._click_through_lock:
+            self._hovered = False
+            self._set_win32_click_through(True)
+            return
+
+        local = QPointF(gpos.x() - self.x(), gpos.y() - self.y())
+        inside_box = 0 <= local.x() <= self.width() and 0 <= local.y() <= self.height()
+        zone = ""
+        if inside_box:
+            interactive = self._is_interactive_at(local)
+            self._hovered = interactive
+            self._set_win32_click_through(not interactive)
+            if interactive and self._animator.is_edge_peeking and time.time() >= self._edge_peek_grace_until:
+                self._pop_out_from_edge()
+            if self._drag_active:
+                zone = "drag"
+            elif interactive:
+                if self._hover_alpha > 0.25 and self._pill_rect().contains(local):
+                    zone = "pointer"
+                else:
+                    sr = self._sprite_rect()
+                    ny = (local.y() - sr.top()) / max(1.0, sr.height())
+                    zone = "pointer" if ny <= 0.52 else "body"
+        else:
+            self._hovered = False
+            self._set_win32_click_through(False)
+
+        if zone != self._cursor_zone:
+            self._cursor_zone = zone
+            if zone == "drag":
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            elif zone == "pointer":
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            elif zone == "body":
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            else:
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def _pop_out_from_edge(self) -> None:
+        geo = self._edge_peek_geo
+        self._edge_peek_geo = None
+        if geo is None:
+            screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+            geo = screen.availableGeometry() if screen else None
+        if geo is not None:
+            if self._edge_peek_side == "left":
+                target_x = int(geo.left() + 36)
+            else:
+                target_x = int(geo.right() - self.width() - 36)
+            self.move(target_x, int(geo.bottom() - self.height() - 4))
+            self._sync_pos_f()
+        self._animator.set_edge_peeking(False)
+        sr = self._sprite_rect()
+        self._vfx.spawn_emote("♥", sr.center().x() + 62.0 * self._scale, sr.top() + 62.0 * self._scale)
+        self._emit_anchor()
+        if self._on_peek_return:
+            self._on_peek_return()
+
+    def _update_adaptive_interval(self) -> None:
+        idle_sec = get_idle_seconds()
+        active = (
+            self._hovered
+            or self._drag_active
+            or self._physics_active
+            or self._toy_mode
+            or (self._ball is not None and self._ball.isVisible())
+            or self._animator.is_active_motion
+            or self._vfx.has_burst
+            or self._audio.is_speaking
+        )
+        if self._perf_mode == PerfMode.ULTRA:
+            target_ms = 16
+        elif self._perf_mode == PerfMode.ECO:
+            target_ms = 33 if active else (333 if idle_sec > 180 else 83)
+        else:
+            target_ms = 16 if active else (200 if idle_sec > 180 else 50)
+        if self._render_timer.interval() != target_ms:
+            self._render_timer.setInterval(target_ms)
+
+    def _on_frame(self) -> None:
+        if not self.isVisible():
+            return
+        now = time.perf_counter()
+        dt = min(0.08, max(0.001, now - self._last_frame_ts))
+        self._last_frame_ts = now
+
+        self._fps_counter += 1
+        if now - self._fps_window_ts >= 1.0:
+            self.current_fps = max(1, int(round(self._fps_counter / (now - self._fps_window_ts))))
+            self._fps_counter = 0
+            self._fps_window_ts = now
+
+        self._update_adaptive_interval()
+
+        patrolling = False
+        walk_speed = 1.0
+        screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+        geo = screen.availableGeometry() if screen else None
+
+        # Follow perched foreground window dynamically or gracefully dismount if minimized/closed
+        if self._animator.is_perching and self._perch_hwnd is not None and not self._drag_active:
+            self._perch_check_tick = (self._perch_check_tick + 1) % 4
+            if self._perch_check_tick == 0:
+                hwnd_p = self._perch_hwnd
+                alive = False
+                try:
+                    alive = bool(win32gui.IsWindow(hwnd_p) and win32gui.IsWindowVisible(hwnd_p) and not win32gui.IsIconic(hwnd_p))
+                except Exception:
+                    alive = False
+                if alive:
+                    try:
+                        l, t, r, _b = win32gui.GetWindowRect(hwnd_p)
+                        min_t = self._perch_min_top_y(geo) if geo is not None else 160
+                        if t < min_t:
+                            alive = False
+                        else:
+                            sr_p = self._sprite_rect()
+                            target_x = int(max(l - self.width() * 0.2, min(r - self.width() * 0.75, l + self._perch_rel_x)))
+                            target_y = int(t - sr_p.bottom() + 14.0 * self._scale)
+                            if abs(target_x - self.x()) > 1 or abs(target_y - self.y()) > 1:
+                                self._move_f(float(target_x), float(target_y))
+                                self._clamp_to_screen()
+                                self._emit_anchor()
+                    except Exception:
+                        alive = False
+                if not alive:
+                    self._perch_hwnd = None
+                    self._animator.set_perching(False)
+                    sr_u = self._sprite_rect()
+                    self._vfx.spawn_emote("！？", sr_u.center().x() + 56.0 * self._scale, sr_u.top() + 58.0 * self._scale)
+                    if self._gravity_enabled:
+                        self._vel_x = 0.0
+                        self._vel_y = 60.0
+                        self._physics_reason = "unperch"
+                        self._physics_active = True
+
+        if self._physics_active and geo is not None and not self._drag_active:
+            self._vel_y += 1850.0 * dt
+            nx = self._pos_fx + self._vel_x * dt
+            ny = self._pos_fy + self._vel_y * dt
+            min_x = float(geo.left() - 16)
+            max_x = float(geo.right() - self.width() + 16)
+            floor_y = float(geo.bottom() - self.height() - 4)
+            if nx <= min_x:
+                nx = min_x
+                self._vel_x = abs(self._vel_x) * 0.55
+                self._facing_left = False
+            elif nx >= max_x:
+                nx = max_x
+                self._vel_x = -abs(self._vel_x) * 0.55
+                self._facing_left = True
+            if ny >= floor_y:
+                ny = floor_y
+                if abs(self._vel_y) > 420.0:
+                    self._vel_y = -abs(self._vel_y) * 0.34
+                    self._vel_x *= 0.65
+                else:
+                    was_reason = self._physics_reason
+                    self._vel_x = 0.0
+                    self._vel_y = 0.0
+                    self._physics_active = False
+                    self._physics_reason = ""
+                    if was_reason in ("throw", "unperch"):
+                        self._audio.play_chime()
+                    self._animator.land_impact()
+                    sr = self._sprite_rect()
+                    self._vfx.spawn_emote("✨", sr.center().x() + 56.0 * self._scale, sr.top() + 58.0 * self._scale)
+                    if was_reason == "throw":
+                        self._on_drag_end()
+            self._move_f(nx, ny)
+            self._emit_anchor()
+
+        elif self._toy_mode and geo is not None and not self._drag_active:
+            self._look_flip_at = 0.0
+            if self._butterfly is not None and self._butterfly.isVisible():
+                bpos = self._butterfly.center_global()
+                self._vfx.set_butterfly_toy(False)
+            else:
+                bpos = QPointF(QCursor.pos())
+                self._vfx.set_butterfly_toy(True, bpos.x() - self.x(), bpos.y() - self.y())
+            sr_t = self._sprite_rect()
+            cx = float(self.x()) + sr_t.center().x()
+            dx = bpos.x() - cx
+            min_x, max_x = self._walk_bounds(geo)
+            old_x = self.x()
+            at_edge = (dx < 0 and old_x <= min_x + 1) or (dx > 0 and old_x >= max_x - 1)
+            vert_ok = bpos.y() >= (self.y() + sr_t.top() - 75.0 * self._scale)
+            caught = (
+                time.time() >= self._toy_grace_until
+                and vert_ok
+                and (abs(dx) <= max(54.0 * self._scale, 42.0) or (at_edge and abs(dx) <= 120.0 * self._scale))
+            )
+            if caught:
+                self.set_toy_mode(False)
+                self._vel_x = 0.0
+                self._vel_y = -430.0
+                self._physics_reason = "hop"
+                self._physics_active = True
+                self._vfx.spawn_headpat_burst(sr_t.center().x(), sr_t.top() + 45.0 * self._scale)
+                if self._on_toy_caught:
+                    self._on_toy_caught()
+            else:
+                if abs(dx) > 12.0:
+                    self._facing_left = dx < 0
+                if at_edge or abs(dx) < 28.0:
+                    self._chase_moving = False
+                elif abs(dx) > 54.0:
+                    self._chase_moving = True
+                nx_f = self._pos_fx
+                if self._chase_moving:
+                    step_dir = 1.0 if dx > 0 else -1.0
+                    nx_f = max(float(min_x), min(float(max_x), self._pos_fx + step_dir * min(abs(dx), dt * 210.0)))
+                floor_y = float(geo.bottom() - self.height() - 4)
+                dy_floor = floor_y - self._pos_fy
+                ny_f = self._pos_fy + (math.copysign(min(abs(dy_floor), dt * 420.0), dy_floor) if abs(dy_floor) > 1.0 else 0.0)
+                self._move_f(nx_f, ny_f)
+                self._emit_anchor()
+                patrolling = self._chase_moving and not at_edge
+                walk_speed = 1.45
+
+        elif self._animator.is_dancing and not self._drag_active:
+            self._look_flip_at = 0.0
+            patrolling = False
+            now_d = time.time()
+            if geo is not None:
+                min_x, max_x = self._walk_bounds(geo)
+                sway_dx = math.sin(now_d * 3.35) * 32.0 * dt
+                nx_f = max(float(min_x), min(float(max_x), self._pos_fx + sway_dx))
+                self._move_f(nx_f, float(self.y()))
+                self._emit_anchor()
+
+        elif self._ball is not None and self._ball.isVisible() and geo is not None and not self._drag_active:
+            self._look_flip_at = 0.0
+            if self._animator.is_perching:
+                self._perch_hwnd = None
+                self._animator.set_perching(False)
+            b_pt = self._ball.center_global()
+            sr_b = self._sprite_rect()
+            pet_cx = float(self.x()) + sr_b.center().x()
+            dx = b_pt.x() - pet_cx
+            if abs(dx) > 14.0:
+                self._facing_left = dx < 0
+            min_x, max_x = self._walk_bounds(geo)
+            old_x = self.x()
+            at_edge = (old_x <= min_x + 1 and dx < 0) or (old_x >= max_x - 1 and dx > 0)
+
+            if self._animator.has_timed_action:
+                self._chase_moving = False
+            elif self._ball.is_dragging:
+                if at_edge or abs(dx) < 56.0:
+                    self._chase_moving = False
+                elif abs(dx) > 96.0:
+                    self._chase_moving = True
+            else:
+                if at_edge or abs(dx) < 22.0:
+                    self._chase_moving = False
+                elif abs(dx) > 48.0:
+                    self._chase_moving = True
+
+            chase_speed = 140.0 if self._ball.is_dragging else 285.0
+            nx_f = self._pos_fx
+            if self._chase_moving:
+                nx_f = max(float(min_x), min(float(max_x), self._pos_fx + math.copysign(min(abs(dx), dt * chase_speed), dx)))
+            floor_y = float(geo.bottom() - self.height() - 4)
+            ny_f = self._pos_fy
+            if not self._physics_active:
+                dy_floor = floor_y - self._pos_fy
+                ny_f = self._pos_fy + (math.copysign(min(abs(dy_floor), dt * 420.0), dy_floor) if abs(dy_floor) > 1.0 else 0.0)
+            self._move_f(nx_f, ny_f)
+            self._emit_anchor()
+            patrolling = self._chase_moving and not at_edge
+            walk_speed = 1.15 if self._ball.is_dragging else 1.55
+
+            if self._ball.is_resting():
+                if self._ball_rally > 0 and not self._ball_rest_handled:
+                    self._ball_rest_handled = True
+                    ended_rally = self._ball_rally
+                    self._ball_rally = 0
+                    if self._on_ball_dropped:
+                        self._on_ball_dropped(ended_rally)
+                if abs(dx) <= max(82.0 * self._scale, 66.0) or (at_edge and abs(dx) <= 135.0 * self._scale):
+                    self._ball_rally = 0
+                    self._ball_rest_handled = False
+                    bias = (geo.center().x() - b_pt.x()) * 0.85
+                    kick_vx = bias + random.choice((-1.0, 1.0)) * random.uniform(120.0, 240.0)
+                    kick_vy = -random.uniform(550.0, 700.0)
+                    self._ball.kick_by_pet(kick_vx, kick_vy)
+                    self._animator.trigger_ball_kick(side=1 if dx >= 0 else -1)
+                    self._animator.land_impact()
+                    self._vfx.spawn_headpat_burst(sr_b.center().x(), sr_b.top() + 42.0 * self._scale)
+                    self._vfx.spawn_emote("♪", sr_b.center().x() + 60.0 * self._scale, sr_b.top() + 50.0 * self._scale)
+            else:
+                self._ball_rest_handled = False
+                top_y = self.y() + sr_b.top() + 56.0 * self._scale
+                bot_y = self.y() + sr_b.bottom() + 14.0 * self._scale
+                close_x = abs(dx) <= max(68.0 * self._scale, 52.0) or (at_edge and abs(dx) <= 115.0 * self._scale)
+                if close_x and top_y <= b_pt.y() <= bot_y and self._ball.can_pet_hit():
+                    self._ball_rally += 1
+                    bias = (geo.center().x() - b_pt.x()) * 0.65
+                    kick_vx = bias + random.uniform(-160.0, 160.0)
+                    kick_vy = -random.uniform(560.0, 740.0)
+                    self._ball.kick_by_pet(kick_vx, kick_vy)
+                    self._animator.trigger_ball_kick(side=1 if dx >= 0 else -1)
+                    self._animator._squash_vel = max(self._animator._squash_vel, 1.45)
+                    self._vfx.spawn_headpat_burst(sr_b.center().x(), sr_b.top() + 38.0 * self._scale)
+                    tag = f"★{self._ball_rally}" if self._ball_rally >= 3 else "♪"
+                    self._vfx.spawn_emote(tag, sr_b.center().x() + 60.0 * self._scale, sr_b.top() + 50.0 * self._scale)
+                    if self._on_ball_juggled:
+                        self._on_ball_juggled(self._ball_rally)
+
+        elif (
+            self._patrol_enabled
+            and not self._drag_active
+            and not self._hovered
+            and not self._audio.is_speaking
+            and not self._animator.is_perching
+            and not self._animator.is_edge_peeking
+            and not self._animator.has_timed_action
+            and self._animator.mood != PetMood.SLEEPY
+            and self._animator.locked_mood is None
+        ):
+            self._look_flip_at = 0.0
+            now_p = time.time()
+            if now_p >= self._patrol_next_ts and geo is not None:
+                if self._patrol_until <= now_p:
+                    self._patrol_until = now_p + random.uniform(4.0, 8.5)
+                    if random.random() < 0.30:
+                        self._patrol_dir = -self._patrol_dir
+                if now_p < self._patrol_until:
+                    floor_y = float(geo.bottom() - self.height() - 4)
+                    dy_floor = floor_y - self._pos_fy
+                    if dy_floor > 24.0:
+                        ny_f = self._pos_fy + min(dy_floor, dt * 420.0)
+                        self._move_f(self._pos_fx, ny_f)
+                        self._emit_anchor()
+                        patrolling = False
+                    else:
+                        patrolling = True
+                        self._facing_left = self._patrol_dir < 0
+                        min_x, max_x = self._walk_bounds(geo)
+                        base_spd = 76.0 * max(0.75, min(1.3, self._scale))
+                        stride_surge = 1.0 + 0.14 * math.sin(self._animator._walk_phase * 2.0 - 0.4)
+                        target_vx = self._patrol_dir * base_spd * stride_surge
+                        self._patrol_vel_smooth += (target_vx - self._patrol_vel_smooth) * (1.0 - math.exp(-14.0 * dt))
+                        nx_f = self._pos_fx + self._patrol_vel_smooth * dt
+                        walk_speed = 1.05
+                        hit_edge = False
+                        if nx_f <= min_x:
+                            nx_f = float(min_x)
+                            self._patrol_dir = 1
+                            self._patrol_vel_smooth = 0.0
+                            hit_edge = True
+                        elif nx_f >= max_x:
+                            nx_f = float(max_x)
+                            self._patrol_dir = -1
+                            self._patrol_vel_smooth = 0.0
+                            hit_edge = True
+                        ny_f = self._pos_fy + (math.copysign(min(abs(dy_floor), dt * 420.0), dy_floor) if abs(dy_floor) > 1.0 else 0.0)
+                        self._move_f(nx_f, ny_f)
+                        self._emit_anchor()
+                        if time.time() - self._last_hop_emote_ts >= 7.0:
+                            self._last_hop_emote_ts = time.time()
+                            sr = self._sprite_rect()
+                            self._vfx.spawn_emote("♪", sr.center().x() + 62.0 * self._scale, sr.top() + 62.0 * self._scale)
+                        if hit_edge:
+                            self._patrol_next_ts = now_p + random.uniform(10.0, 20.0)
+                            self._patrol_until = 0.0
+                else:
+                    self._patrol_next_ts = now_p + random.uniform(10.0, 20.0)
+                    self._patrol_until = 0.0
+
+        if not patrolling:
+            self._patrol_vel_smooth *= math.exp(-14.0 * dt)
+
+        if self._drag_active or self._animator.is_edge_peeking:
+            self._look_flip_at = 0.0
+
+        if self._hovered and self._patrol_until > 0.0 and not self._drag_active and not self._animator.is_perching:
+            now_h = time.time()
+            self._patrol_until = 0.0
+            self._patrol_next_ts = max(self._patrol_next_ts, now_h + 2.5)
+
+        now_idle = time.time()
+        if self._look_flip_at > 0.0 and now_idle >= self._look_flip_at and not self._drag_active:
+            self._look_flip_at = 0.0
+            self._facing_left = not self._facing_left
+
+        if (
+            not patrolling
+            and not self._hovered
+            and not self._drag_active
+            and not self._physics_active
+            and not self._toy_mode
+            and not (self._ball is not None and self._ball.isVisible())
+            and not self._animator.is_dancing
+            and not self._animator.is_perching
+            and not self._animator.is_edge_peeking
+            and not self._animator.is_blood_moon
+            and not self._animator.is_eating
+            and not self._animator.has_timed_action
+            and not self._audio.is_speaking
+            and self._animator.locked_mood is None
+            and self._animator.mood != PetMood.SLEEPY
+            and now_idle >= self._next_idle_action_ts
+        ):
+            self._next_idle_action_ts = now_idle + random.uniform(18.0, 32.0)
+            sr_i = self._sprite_rect()
+            ex_i = sr_i.center().x() + 58.0 * self._scale
+            ey_i = sr_i.top() + 58.0 * self._scale
+            act = random.choice(("wave", "twirl", "stretch", "waltz", "hug_homu", "hop_joy", "rest_sit", "look_around"))
+            if act == "wave":
+                self._animator.trigger_wave(2.8)
+                self._vfx.spawn_emote("♪", ex_i, ey_i)
+            elif act == "twirl":
+                self._animator.trigger_twirl(1.5)
+                self._vfx.spawn_emote("✨", ex_i, ey_i)
+            elif act == "stretch":
+                self._animator.trigger_stretch(2.6)
+                self._vfx.spawn_emote("✨", ex_i, ey_i)
+            elif act == "waltz":
+                self.trigger_waltz(5.0)
+            elif act == "hug_homu":
+                self.trigger_hug_homu(4.5)
+            elif act == "hop_joy":
+                self._vel_x = 0.0
+                self._vel_y = -320.0
+                self._physics_reason = "idle_hop"
+                self._physics_active = True
+                self._animator.set_mood(PetMood.HAPPY, hold_sec=2.4)
+                self._vfx.spawn_emote("♪", ex_i, ey_i)
+            elif act == "look_around":
+                self._facing_left = not self._facing_left
+                self._look_flip_at = now_idle + 1.5
+                self._vfx.spawn_emote("✨", ex_i, ey_i)
+            else:
+                self._animator.set_mood(PetMood.SIT, hold_sec=7.5)
+                self._vfx.spawn_emote("♪", ex_i, ey_i)
+
+        self._pose = self._animator.step(dt, voice_rms=self._audio.rms_level, patrol_active=patrolling, walk_speed=walk_speed)
+        if self._animator.mood == PetMood.SLEEPY and not self._drag_active:
+            now_wall = time.time()
+            if now_wall - self._last_zzz_ts >= 4.5:
+                self._last_zzz_ts = now_wall
+                sr_z = self._sprite_rect()
+                self._vfx.spawn_emote("Zzz", sr_z.center().x() + 58.0 * self._scale, sr_z.top() + 56.0 * self._scale, life=2.6)
+        sr = self._sprite_rect()
+        self._vfx.step(dt, sr.center().x(), sr.center().y())
+
+        target_hover = 1.0 if (self._hovered or self._focus.active) else 0.0
+        self._hover_alpha += (target_hover - self._hover_alpha) * min(1.0, dt * 8.0)
+
+        self.update()
+
+    def wheelEvent(self, event) -> None:  # type: ignore[override]
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        step = 0.05 if delta > 0 else -0.05
+        new_scale = round(max(0.50, min(2.00, self._scale + step)), 2)
+        if abs(new_scale - self._scale) >= 1e-3:
+            self.set_scale(new_scale)
+            self._scale_hud_until = time.time() + 1.2
+            if self._on_scale_changed:
+                self._on_scale_changed(new_scale)
+        event.accept()
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.RightButton:
+            self._on_right_click(event.globalPosition())
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            local = QPointF(event.position())
+            if self._hover_alpha > 0.25 and self._pill_rect().contains(local):
+                self._on_open_bond()
+                return
+            self._physics_active = False
+            self._physics_reason = ""
+            self._perch_hwnd = None
+            self._drag_active = True
+            self._drag_moved = False
+            self._drag_vx = 0.0
+            self._drag_vy = 0.0
+            self._drag_last_ts = time.perf_counter()
+            self._drag_press_global = event.globalPosition()
+            self._drag_last_global = event.globalPosition()
+            self._drag_offset = event.globalPosition() - QPointF(self.pos())
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        local = QPointF(event.position())
+        if self._drag_active:
+            gpos = event.globalPosition()
+            if not self._drag_moved and (gpos - self._drag_press_global).manhattanLength() > 6.0:
+                self._drag_moved = True
+                if self._toy_mode:
+                    self.set_toy_mode(False)
+                self._vfx.clear_action_fx()
+                self._vfx.clear_blood_moon()
+                self._vfx.clear_snack()
+                self._vfx.set_dance_mode(False)
+                self._cursor_zone = "drag"
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self._click_timer.stop()
+                self._animator.begin_drag()
+                self._on_drag_start()
+            if self._drag_moved:
+                now_t = time.perf_counter()
+                dt_m = max(0.004, min(0.08, now_t - self._drag_last_ts))
+                self._drag_last_ts = now_t
+                dx = gpos.x() - self._drag_last_global.x()
+                dy = gpos.y() - self._drag_last_global.y()
+                self._drag_last_global = gpos
+                self._drag_vx = self._drag_vx * 0.45 + (dx / dt_m) * 0.55
+                self._drag_vy = self._drag_vy * 0.45 + (dy / dt_m) * 0.55
+                self._animator.update_drag_velocity(dx)
+                new_pos = gpos - self._drag_offset
+                self.move(int(new_pos.x()), int(new_pos.y()))
+                self._sync_pos_f()
+                snap = self._find_snap_window_rect()
+                self._snap_target = snap
+                self._snap_preview_y = float(snap[2] - self.y()) if snap is not None else None
+                self._emit_anchor()
+            return
+
+        sr = self._sprite_rect()
+        in_head = False
+        if sr.contains(local):
+            nx = (local.x() - sr.left()) / max(1.0, sr.width())
+            if self._facing_left:
+                nx = 1.0 - nx
+            ny = (local.y() - sr.top()) / max(1.0, sr.height())
+            if ny <= 0.52 and self._sprites.is_opaque_at(self._animator.mood, nx, ny):
+                in_head = True
+        if self._animator.handle_head_motion(local.x() / max(0.5, self._scale), in_head):
+            self._vfx.spawn_headpat_burst(local.x(), local.y())
+            self._vfx.spawn_emote("♥", sr.center().x() + 62.0 * self._scale, sr.top() + 62.0 * self._scale)
+            self._on_headpat()
+
+    def _commit_single_poke(self) -> None:
+        stage = self._animator.handle_poke()
+        sr = self._sprite_rect()
+        ex = sr.center().x() + 62.0 * self._scale
+        ey = sr.top() + 62.0 * self._scale
+        if stage == 1:
+            self._vfx.spawn_emote("✨", ex, ey)
+        elif stage == 2:
+            self._vfx.spawn_emote("♥", ex, ey)
+        elif stage == 3:
+            self._vfx.spawn_emote("💢", ex, ey)
+        elif stage == 4:
+            self._vfx.trigger_blood_moon(sr.center().x(), sr.center().y())
+        self._on_poke(stage)
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_active:
+            was_moved = self._drag_moved
+            snap = self._snap_target
+            self._drag_active = False
+            self._drag_moved = False
+            self._snap_target = None
+            self._snap_preview_y = None
+            self._cursor_zone = ""
+            if was_moved:
+                self._patrol_until = 0.0
+                self._patrol_next_ts = time.time() + random.uniform(16.0, 26.0)
+                screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+                sr = self._sprite_rect()
+                if snap is not None:
+                    hwnd_p, l, t_snap, _r = snap
+                    target_y = int(t_snap - sr.bottom() + 14.0 * self._scale)
+                    self.move(self.x(), target_y)
+                    self._clamp_to_screen()
+                    self._perch_hwnd = hwnd_p
+                    self._perch_rel_x = float(self.x() - l)
+                    self._animator.end_drag()
+                    self._animator.set_perching(True)
+                    self._vfx.spawn_emote("♪", sr.center().x() + 62.0 * self._scale, sr.top() + 62.0 * self._scale)
+                    self._emit_anchor()
+                    if self._on_perched:
+                        self._on_perched()
+                    else:
+                        self._on_drag_end()
+                elif (
+                    self._edge_peek_enabled
+                    and screen
+                    and (
+                        (
+                            QGuiApplication.screenAt(QPoint(screen.availableGeometry().right() + 24, int(self.y() + self.height() / 2))) is None
+                            and QCursor.pos().x() >= screen.availableGeometry().right() - 10
+                        )
+                        or (
+                            QGuiApplication.screenAt(QPoint(screen.availableGeometry().left() - 24, int(self.y() + self.height() / 2))) is None
+                            and QCursor.pos().x() <= screen.availableGeometry().left() + 10
+                        )
+                    )
+                    and (self.y() + sr.bottom() < screen.availableGeometry().bottom() - 80)
+                ):
+                    self._animator.end_drag()
+                    peek_side = "left" if QCursor.pos().x() <= screen.availableGeometry().left() + 10 else "right"
+                    self.trigger_edge_peek(side=peek_side)
+                    if self._on_edge_peeked:
+                        self._on_edge_peeked()
+                elif (
+                    self._gravity_enabled
+                    and screen
+                    and math.hypot(self._drag_vx, self._drag_vy) > 480.0
+                ):
+                    self._animator.begin_throw()
+                    self._vel_x = max(-950.0, min(950.0, self._drag_vx))
+                    self._vel_y = max(-850.0, min(550.0, self._drag_vy))
+                    self._physics_reason = "throw"
+                    self._physics_active = True
+                else:
+                    self._clamp_to_screen()
+                    self._animator.end_drag()
+                    self._on_drag_end()
+                    self._emit_anchor()
+            else:
+                self._click_timer.start()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._click_timer.stop()
+            self._drag_active = False
+            self._drag_moved = False
+            if self._hover_alpha > 0.25 and self._pill_rect().contains(QPointF(event.position())):
+                return
+            if self._on_double_click:
+                self._on_double_click()
+
+    def trigger_blood_moon_fx(self) -> None:
+        self._vfx.clear_action_fx()
+        self._next_idle_action_ts = time.time() + random.uniform(22.0, 34.0)
+        self._animator.trigger_blood_moon()
+        sr = self._sprite_rect()
+        self._vfx.trigger_blood_moon(sr.center().x(), sr.center().y())
+
+    def spawn_celebration_hearts(self) -> None:
+        sr = self._sprite_rect()
+        self._vfx.spawn_headpat_burst(sr.center().x(), sr.top() + 42)
+        self._vfx.spawn_emote("✨", sr.center().x() + 62.0 * self._scale, sr.top() + 62.0 * self._scale)
+
+    def spawn_emote(self, symbol: str) -> None:
+        sr = self._sprite_rect()
+        self._vfx.spawn_emote(symbol, sr.center().x() + 62.0 * self._scale, sr.top() + 62.0 * self._scale)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        disable_win11_dwm_frame(self)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if self.width() != self._target_w or self.height() != self._target_h:
+            enforce_fixed_widget_size(self, self._target_w, self._target_h)
+            QTimer.singleShot(0, lambda: enforce_fixed_widget_size(self, self._target_w, self._target_h))
+
+    @staticmethod
+    def _blink_amount(t: float, mood: PetMood) -> float:
+        """Smooth natural blinking cycle on pixel-matched IDLE sprite without mouth-flash."""
+        if mood != PetMood.IDLE:
+            return 0.0
+        cycle = t % 7.6
+        for start, dur in ((3.20, 0.16), (6.50, 0.15), (6.72, 0.15)):
+            if start <= cycle <= start + dur:
+                u = (cycle - start) / dur
+                return math.sin(u * math.pi) ** 1.3
+        return 0.0
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        pose = getattr(self, "_pose", None)
+        if pose is None:
+            pose = self._animator.step(0.016, 0.0, False)
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        sr = self._sprite_rect()
+        cx, cy = sr.center().x(), sr.center().y()
+
+        # Soft ground contact shadow beneath Luna's shoes
+        if pose.shadow_alpha > 0.01 and pose.shadow_scale > 0.01:
+            srx = 46.0 * self._scale * pose.shadow_scale
+            sry = 9.0 * self._scale * pose.shadow_scale
+            sx_c = sr.center().x() + pose.offset_x * 0.4
+            sy_c = sr.bottom() - 15.0 * self._scale
+            painter.save()
+            painter.translate(sx_c, sy_c)
+            painter.scale(1.0, sry / max(1.0, srx))
+            sgrad = QRadialGradient(0.0, 0.0, srx)
+            a_c = int(max(0, min(255, pose.shadow_alpha * 255)))
+            sgrad.setColorAt(0.0, QColor(34, 12, 26, a_c))
+            sgrad.setColorAt(0.65, QColor(34, 12, 26, int(a_c * 0.45)))
+            sgrad.setColorAt(1.0, QColor(34, 12, 26, 0))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(sgrad)
+            painter.drawEllipse(QPointF(0.0, 0.0), srx, srx)
+            painter.restore()
+
+        self._vfx.paint_back(painter, cx, cy, pose.aura_energy)
+
+        blink = self._blink_amount(pose.time_sec, pose.curr_mood)
+        now_m = time.monotonic()
+        if pose.voice_rms >= 0.08:
+            self._talk_open_until = now_m + 0.075
+        mouth_open = now_m < self._talk_open_until
+
+        if self._rig.ready:
+            self._rig.paint_rig(
+                painter,
+                pose,
+                sr,
+                accessories=self._accessories,
+                facing_left=self._facing_left,
+                mouth_open=mouth_open,
+                blink_amount=blink,
+            )
+        else:
+            pivot_x = sr.center().x() + pose.offset_x
+            pivot_y = sr.bottom() + pose.offset_y
+
+            painter.save()
+            painter.translate(pivot_x, pivot_y)
+            painter.rotate(pose.rotation_deg)
+            painter.scale(-pose.scale_x if self._facing_left else pose.scale_x, pose.scale_y)
+            draw_rect = QRectF(-sr.width() / 2.0, -sr.height(), sr.width(), sr.height())
+
+            curr_pm = self._sprites.pixmap(pose.curr_mood)
+            if pose.curr_mood == PetMood.IDLE and mouth_open and blink < 0.65:
+                talk_pm = self._sprites.extra_pixmap("talk")
+                if talk_pm is not None:
+                    curr_pm = talk_pm
+            elif blink >= 0.65 and pose.curr_mood == PetMood.IDLE:
+                blink_pm = self._sprites.extra_pixmap("blink")
+                if blink_pm is not None:
+                    curr_pm = blink_pm
+
+            if pose.blend < 0.99 and pose.prev_mood != pose.curr_mood:
+                prev_pm = self._sprites.pixmap(pose.prev_mood)
+                if prev_pm is not None:
+                    painter.setOpacity(1.0)
+                    painter.drawPixmap(draw_rect, prev_pm, QRectF(0.0, 0.0, float(prev_pm.width()), float(prev_pm.height())))
+            if curr_pm is not None:
+                painter.setOpacity(pose.blend if pose.prev_mood != pose.curr_mood else 1.0)
+                painter.drawPixmap(draw_rect, curr_pm, QRectF(0.0, 0.0, float(curr_pm.width()), float(curr_pm.height())))
+            painter.setOpacity(1.0)
+
+            dx_c, dy_c = self._sprites.head_offset(pose.curr_mood)
+            if pose.blend < 0.99 and pose.prev_mood != pose.curr_mood:
+                dx_p, dy_p = self._sprites.head_offset(pose.prev_mood)
+                dx_h = dx_p + (dx_c - dx_p) * pose.blend
+                dy_h = dy_p + (dy_c - dy_p) * pose.blend
+            else:
+                dx_h, dy_h = dx_c, dy_c
+
+            painter.save()
+            painter.translate(dx_h * self._scale, dy_h * self._scale)
+            paint_head_accessories(painter, self._accessories, head_top_y=-sr.height() * 0.81, head_w=sr.width(), t=pose.time_sec)
+            painter.restore()
+
+            painter.restore()
+
+        self._vfx.paint_front(painter)
+
+        if time.time() < self._scale_hud_until:
+            painter.save()
+            badge = QRectF((self.width() - 96.0) / 2.0, max(8.0, sr.top() + 8.0), 96.0, 24.0)
+            painter.setBrush(BG_DARK_TOP)
+            painter.setPen(QPen(ACCENT_GOLD, 1.3))
+            painter.drawRoundedRect(badge, 10.0, 10.0)
+            painter.setFont(QFont("Microsoft YaHei UI", 9, QFont.Weight.Bold))
+            painter.setPen(ACCENT_GOLD)
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, f"🔍 {int(round(self._scale * 100))}%")
+            painter.restore()
+
+        if self._snap_preview_y is not None and self._drag_moved:
+            painter.save()
+            bar_w = 180.0 * self._scale
+            bar_x = (self.width() - bar_w) / 2.0
+            bar_y = max(14.0, min(self.height() - 18.0, self._snap_preview_y))
+            painter.setPen(QPen(ACCENT_GOLD, 2.5, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(bar_x, bar_y), QPointF(bar_x + bar_w, bar_y))
+            tag = QRectF((self.width() - 130.0) / 2.0, max(4.0, bar_y - 24.0), 130.0, 20.0)
+            painter.setBrush(BG_DARK_TOP)
+            painter.setPen(QPen(ACCENT_GOLD, 1.0))
+            painter.drawRoundedRect(tag, 8.0, 8.0)
+            painter.setFont(QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold))
+            painter.setPen(ACCENT_GOLD)
+            painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, "🪟 松手坐上窗口")
+            painter.restore()
+
+        if self._hover_alpha > 0.03 and not self._animator.is_edge_peeking:
+            painter.save()
+            painter.setOpacity(self._hover_alpha)
+            pill = self._pill_rect()
+            painter.setBrush(BG_DARK_TOP)
+            painter.setPen(QPen(ACCENT_CRIMSON, 1.1))
+            painter.drawRoundedRect(pill, 12.0, 12.0)
+
+            painter.setFont(QFont("Microsoft YaHei UI", 7 if self._scale < 0.72 else 8, QFont.Weight.Bold))
+            if self._focus.active:
+                m, s = divmod(self._focus.remaining_sec, 60)
+                label = f"⏱ {m:02d}:{s:02d} · Lv.{self._bond_level}" if self._scale < 0.72 else f"⏱ {m:02d}:{s:02d} · Lv.{self._bond_level} {self._bond_title}"
+                painter.setPen(ACCENT_GOLD)
+            else:
+                label = f"♥ Lv.{self._bond_level} {self._bond_title}" if self._scale < 0.72 else f"♥ Lv.{self._bond_level} · {self._bond_title} ({self._bond_xp})"
+                painter.setPen(TEXT_PRIMARY)
+            painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, label)
+            painter.restore()
+
+        painter.end()

@@ -1,0 +1,1343 @@
+"""Sleek floating Sweet-Gothic Glass Drawer: Chat, Cute Feed/Dress-up, Focus, Gallery, Settings/HUD."""
+
+from __future__ import annotations
+
+import datetime
+import pathlib
+import random
+from typing import Callable, List, Optional, Sequence
+
+from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
+from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.models import AccessoryId, AppConfig, BondState, FocusState, PerfMode, PetMood, VoiceLine
+from core.paths import RESOURCE_ROOT
+from ui.theme import ACCENT_GOLD, ACCENT_ROSE, GOTHIC_QSS, disable_win11_dwm_frame, enforce_fixed_widget_size, paint_gothic_card
+
+
+def _build_mini_luna_avatar(size: int = 40) -> QPixmap:
+    """Create a circular anti-aliased Luna miniature avatar with gold rim."""
+    canvas = QPixmap(size, size)
+    canvas.fill(Qt.GlobalColor.transparent)
+    p = QPainter(canvas)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+    src_path = RESOURCE_ROOT / "assets" / "sprites" / "idle.png"
+    if not src_path.exists():
+        src_path = RESOURCE_ROOT / "assets" / "sprites" / "part_head_sclera.png"
+
+    clip = QPainterPath()
+    clip.addEllipse(QRectF(2.0, 2.0, size - 4.0, size - 4.0))
+    p.save()
+    p.setClipPath(clip)
+    p.fillRect(0, 0, size, size, QColor(54, 18, 42))
+    if src_path.exists():
+        pm = QPixmap(str(src_path))
+        if not pm.isNull():
+            face_crop = pm.copy(QRect(150, 145, 480, 440))
+            p.drawPixmap(QRect(2, 2, size - 4, size - 4), face_crop)
+    p.restore()
+    p.setPen(QPen(ACCENT_GOLD, 1.6))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QRectF(1.5, 1.5, size - 3.0, size - 3.0))
+    p.end()
+    return canvas
+
+
+class FocusRingWidget(QWidget):
+    """Custom-painted circular crimson moon-phase timer widget."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._progress = 1.0
+        self._time_text = "25:00"
+        self._active = False
+        self.setFixedSize(172, 172)
+
+    def set_state(self, focus: FocusState) -> None:
+        self._active = focus.active
+        total = max(1, focus.duration_min * 60)
+        rem = focus.remaining_sec if focus.active else total
+        self._progress = max(0.0, min(1.0, rem / total))
+        mins, secs = divmod(rem, 60)
+        self._time_text = f"{mins:02d}:{secs:02d}"
+        self.update()
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        r = 70.0
+
+        p.setPen(QPen(QColor(86, 30, 56, 180), 8.0))
+        p.setBrush(QColor(24, 10, 24, 210))
+        p.drawEllipse(QPointF(cx, cy), r, r)
+
+        arc_rect = QRectF(cx - r, cy - r, r * 2, r * 2)
+        p.setPen(QPen(ACCENT_ROSE if self._active else ACCENT_GOLD, 8.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawArc(arc_rect, 90 * 16, -int(360 * 16 * self._progress))
+
+        p.setPen(QColor(255, 244, 248))
+        p.setFont(QFont("Consolas", 21, QFont.Weight.Bold))
+        p.drawText(QRectF(0, cy - 22, self.width(), 30), Qt.AlignmentFlag.AlignCenter, self._time_text)
+
+        p.setPen(ACCENT_GOLD)
+        p.setFont(QFont("Microsoft YaHei UI", 9))
+        sub = "血月专注监督中" if self._active else "准备开启誓约"
+        p.drawText(QRectF(0, cy + 12, self.width(), 22), Qt.AlignmentFlag.AlignCenter, sub)
+        p.end()
+
+
+class CompanionDrawer(QWidget):
+    """Floating sweet-velvet companion drawer anchored alongside Luna."""
+
+    def __init__(
+        self,
+        on_send_chat: Callable[[str], None],
+        on_peek: Callable[[], None],
+        on_replay_line: Callable[[str], None],
+        on_play_gallery: Callable[[str], None],
+        on_feed_snack: Callable[[str], None],
+        on_set_accessory: Callable[[str], None],
+        on_cute_action: Callable[[str], None],
+        on_start_focus: Callable[[int], None],
+        on_stop_focus: Callable[[], None],
+        on_save_config: Callable[[dict], None],
+        on_scale_preview: Callable[[float], None],
+        on_preview_mood: Optional[Callable[[str], None]] = None,
+        on_test_api: Optional[Callable[[str, str, str], None]] = None,
+        on_set_alarm: Optional[Callable[[str, int], None]] = None,
+        on_cancel_alarm: Optional[Callable[[], None]] = None,
+        on_toggle_mood_lock: Optional[Callable[[bool], None]] = None,
+        on_set_water_reminder: Optional[Callable[[int], None]] = None,
+        on_volume_preview: Optional[Callable[[float], None]] = None,
+        on_volume_release: Optional[Callable[[], None]] = None,
+        on_clear_chat: Optional[Callable[[], None]] = None,
+        on_stop_voice: Optional[Callable[[], None]] = None,
+        on_set_autostart: Optional[Callable[[bool], None]] = None,
+        on_daily_checkin: Optional[Callable[[], None]] = None,
+    ) -> None:
+        super().__init__(None)
+        self._on_send_chat = on_send_chat
+        self._on_peek = on_peek
+        self._on_replay_line = on_replay_line
+        self._on_play_gallery = on_play_gallery
+        self._on_feed_snack = on_feed_snack
+        self._on_set_accessory = on_set_accessory
+        self._on_cute_action = on_cute_action
+        self._on_start_focus = on_start_focus
+        self._on_stop_focus = on_stop_focus
+        self._on_save_config = on_save_config
+        self._on_scale_preview = on_scale_preview
+        self._on_preview_mood = on_preview_mood
+        self._on_test_api = on_test_api
+        self._on_set_alarm = on_set_alarm
+        self._on_cancel_alarm = on_cancel_alarm
+        self._on_toggle_mood_lock = on_toggle_mood_lock
+        self._on_set_water_reminder = on_set_water_reminder
+        self._on_volume_preview = on_volume_preview
+        self._on_volume_release = on_volume_release
+        self._on_clear_chat = on_clear_chat
+        self._on_stop_voice = on_stop_voice
+        self._on_set_autostart = on_set_autostart
+        self._on_daily_checkin = on_daily_checkin
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet(GOTHIC_QSS)
+        self._target_w = 446
+        self._target_h = 592
+        self.setFixedSize(self._target_w, self._target_h)
+
+        self._drag_offset: Optional[QPointF] = None
+        self._tab_buttons: dict[str, QPushButton] = {}
+        self._acc_buttons: dict[str, QPushButton] = {}
+        self._mood_buttons: dict[str, QPushButton] = {}
+        self._action_buttons: dict[str, tuple[QPushButton, str]] = {}
+        self._size_buttons: dict[int, QPushButton] = {}
+        self._focus_preset_buttons: dict[int, QPushButton] = {}
+        self._filter_buttons: dict[str, QPushButton] = {}
+        self._gallery_buttons: dict[str, QPushButton] = {}
+        self._badge_labels: dict[str, tuple[QLabel, str, str]] = {}
+        self._all_gallery_lines: List[VoiceLine] = []
+        self._unlocked_ids: set[str] = set()
+        self._active_voice_id: Optional[str] = None
+        self._active_mood_val: str = PetMood.IDLE.value
+        self._mood_locked = False
+        self._focus_active_flag = False
+        self._gallery_filter = "all"
+        self._focus_minutes = 25
+
+        self._build_ui()
+        self.hide()
+
+    @staticmethod
+    def _make_transparent_scroll(widget: QWidget) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.viewport().setStyleSheet("background: transparent;")
+        widget.setAutoFillBackground(False)
+        widget.setStyleSheet("background: transparent;")
+        scroll.setWidget(widget)
+        return scroll
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 18, 16, 14)
+        root.setSpacing(10)
+
+        # Header with circular mini Luna avatar
+        hdr = QHBoxLayout()
+        hdr.setSpacing(9)
+        avatar = QLabel()
+        avatar.setFixedSize(40, 40)
+        avatar.setPixmap(_build_mini_luna_avatar(40))
+        hdr.addWidget(avatar)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(1)
+        title = QLabel("月下誓约 · 绯红甜心匣")
+        title.setStyleSheet("font-size: 14px; font-weight: 700; color: #FFE0A6;")
+        sub = QLabel("Lunar Vow: Crimson Love · Collector Edition")
+        sub.setStyleSheet("font-size: 10px; color: #CAA8BA;")
+        title_col.addWidget(title)
+        title_col.addWidget(sub)
+        hdr.addLayout(title_col, 1)
+
+        btn_close = QPushButton("✕")
+        btn_close.setObjectName("GhostBtn")
+        btn_close.setFixedSize(28, 26)
+        btn_close.setStyleSheet("padding: 0px; font-size: 13px; font-weight: 700;")
+        btn_close.clicked.connect(self.hide)
+        hdr.addWidget(btn_close)
+        root.addLayout(hdr)
+
+        # 5 Sleek Tabs
+        tabs = QHBoxLayout()
+        tabs.setSpacing(5)
+        for idx, (key, label) in enumerate(
+            [
+                ("chat", "💬 对话"),
+                ("cute", "🎀 互动"),
+                ("focus", "⏱ 专注"),
+                ("gallery", "🎵 语音"),
+                ("settings", "⚙ 调律"),
+            ]
+        ):
+            btn = QPushButton(label)
+            btn.setObjectName("GhostBtn")
+            btn.setStyleSheet("padding: 5px 6px; font-size: 12px;")
+            btn.clicked.connect(lambda _chk, k=key, i=idx: self.switch_tab(k))
+            tabs.addWidget(btn)
+            self._tab_buttons[key] = btn
+        root.addLayout(tabs)
+
+        self._stack = QStackedWidget()
+        self._stack.addWidget(self._build_chat_tab())
+        self._stack.addWidget(self._build_cute_tab())
+        self._stack.addWidget(self._build_focus_tab())
+        self._stack.addWidget(self._build_gallery_tab())
+        self._stack.addWidget(self._build_settings_tab())
+        root.addWidget(self._stack, 1)
+
+        self.switch_tab("chat")
+
+    def _build_chat_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 4, 0, 0)
+        lay.setSpacing(7)
+
+        # AI mode pill + shortcut to configure cloud AI
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(6)
+        self._ai_badge = QLabel("✦ 52条原声离线模式 · 纯本地零联网")
+        self._ai_badge.setStyleSheet(
+            "background: rgba(52, 18, 42, 200); border: 1px solid rgba(245, 206, 138, 120); "
+            "border-radius: 9px; padding: 4px 9px; font-size: 11px; color: #FFE0A6;"
+        )
+        mode_row.addWidget(self._ai_badge, 1)
+
+        cfg_jump = QPushButton("⚙ 配置AI")
+        cfg_jump.setObjectName("GhostBtn")
+        cfg_jump.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        cfg_jump.clicked.connect(lambda: self.switch_tab("settings"))
+        mode_row.addWidget(cfg_jump)
+
+        clr_btn = QPushButton("🗑 清空")
+        clr_btn.setObjectName("GhostBtn")
+        clr_btn.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        clr_btn.clicked.connect(self._handle_clear_chat_click)
+        mode_row.addWidget(clr_btn)
+        lay.addLayout(mode_row)
+
+        self._chat_container = QWidget()
+        self._chat_layout = QVBoxLayout(self._chat_container)
+        self._chat_layout.setContentsMargins(2, 4, 6, 4)
+        self._chat_layout.setSpacing(8)
+        self._chat_layout.addStretch(1)
+        scroll = self._make_transparent_scroll(self._chat_container)
+        self._chat_scroll = scroll
+        lay.addWidget(scroll, 1)
+
+        chips = QHBoxLayout()
+        chips.setSpacing(5)
+        for label, payload in [
+            ("夸夸我", "夸夸我嘛"),
+            ("今天好累", "今天好累呀"),
+            ("凝视屏幕", "__PEEK__"),
+            ("不许吃醋", "不许乱吃醋哦"),
+        ]:
+            chip = QPushButton(label)
+            chip.setObjectName("GhostBtn")
+            chip.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+            if payload == "__PEEK__":
+                chip.clicked.connect(self._on_peek)
+            else:
+                chip.clicked.connect(lambda _chk, p=payload: self._submit_chat(p))
+            chips.addWidget(chip)
+        lay.addLayout(chips)
+
+        row = QHBoxLayout()
+        self._chat_input = QLineEdit()
+        self._chat_input.setPlaceholderText("对月下说点甜甜的话吧，人类…")
+        self._chat_input.returnPressed.connect(lambda: self._submit_chat(self._chat_input.text()))
+        row.addWidget(self._chat_input, 1)
+
+        send_btn = QPushButton("诉说")
+        send_btn.clicked.connect(lambda: self._submit_chat(self._chat_input.text()))
+        row.addWidget(send_btn)
+        lay.addLayout(row)
+        return page
+
+    def _build_cute_tab(self) -> QWidget:
+        outer = QWidget()
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+        lay.setSpacing(9)
+
+        # 0. Virtual pet care status card (satiety & mood meters)
+        care_card = QFrame()
+        care_card.setStyleSheet(
+            "QFrame { background: rgba(58, 18, 42, 195); border: 1px solid rgba(245, 206, 138, 130); border-radius: 11px; }"
+        )
+        care_lay = QGridLayout(care_card)
+        care_lay.setContentsMargins(10, 8, 10, 8)
+        care_lay.setHorizontalSpacing(8)
+        care_lay.setVerticalSpacing(5)
+
+        self._satiety_lbl = QLabel("🍰 饱食 85%")
+        self._satiety_lbl.setStyleSheet("border: none; background: transparent; color: #FFE0A6; font-size: 11px; font-weight: 700;")
+        self._satiety_bar = QProgressBar()
+        self._satiety_bar.setRange(0, 100)
+        self._satiety_bar.setValue(85)
+        self._care_mood_lbl = QLabel("💖 心情 90%")
+        self._care_mood_lbl.setStyleSheet("border: none; background: transparent; color: #FFB8CC; font-size: 11px; font-weight: 700;")
+        self._care_mood_bar = QProgressBar()
+        self._care_mood_bar.setRange(0, 100)
+        self._care_mood_bar.setValue(90)
+        care_lay.addWidget(self._satiety_lbl, 0, 0)
+        care_lay.addWidget(self._satiety_bar, 0, 1)
+        care_lay.addWidget(self._care_mood_lbl, 1, 0)
+        care_lay.addWidget(self._care_mood_bar, 1, 1)
+        lay.addWidget(care_card)
+
+        # 1. Feeding snacks
+        lbl1 = QLabel("🍓 投喂甜点")
+        lbl1.setStyleSheet("color: #FFE0A6; font-weight: 700; font-size: 12px;")
+        lay.addWidget(lbl1)
+
+        snack_grid = QGridLayout()
+        snack_grid.setSpacing(6)
+        for idx, (kind, title) in enumerate([
+            ("cake", "🍰 草莓蛋糕"),
+            ("macaron", "🧁 马卡龙"),
+            ("tomato", "🍅 番茄汁"),
+            ("tea", "☕ 绯红红茶"),
+        ]):
+            b = QPushButton(title)
+            b.setStyleSheet("padding: 7px 6px; font-size: 12px;")
+            b.clicked.connect(lambda _chk, k=kind: self._on_feed_snack(k))
+            snack_grid.addWidget(b, idx // 2, idx % 2)
+        lay.addLayout(snack_grid)
+
+        # 2. Cute stackable accessories (all 8 options freely toggleable in 3x3 grid)
+        lbl2 = QLabel("🎀 配饰穿搭（可自由叠加）")
+        lbl2.setStyleSheet("color: #FFE0A6; font-weight: 700; font-size: 12px; margin-top: 2px;")
+        lay.addWidget(lbl2)
+
+        acc_grid = QGridLayout()
+        acc_grid.setSpacing(5)
+        for idx, (acc, icon) in enumerate([
+            (AccessoryId.NONE, "全部摘下"),
+            (AccessoryId.HOMU_PLUSH, "🧸吼姆玩偶"),
+            (AccessoryId.MOON_HALO, "🌙新月星环"),
+            (AccessoryId.CROWN, "👑皇冠"),
+            (AccessoryId.VELVET_BOW, "🎀蝴蝶结"),
+            (AccessoryId.HEAD_BAT, "🦇小蝙蝠"),
+            (AccessoryId.SUNGLASSES, "🕶墨镜"),
+            (AccessoryId.CAT_HEADPHONES, "🎧猫耳机"),
+            (AccessoryId.CRIMSON_ROSE, "🌹绯红蔷薇"),
+        ]):
+            b = QPushButton(icon)
+            b.setObjectName("GhostBtn")
+            b.setStyleSheet("padding: 6px 4px; font-size: 11px;")
+            b.clicked.connect(lambda _chk, aid=acc.value: self._select_accessory_btn(aid))
+            acc_grid.addWidget(b, idx // 3, idx % 3)
+            self._acc_buttons[acc.value] = b
+        lay.addLayout(acc_grid)
+
+        # 3. Quick size switcher + wheel hint
+        lbl_sz = QLabel("📏 体形大小")
+        lbl_sz.setStyleSheet("color: #FFE0A6; font-weight: 700; font-size: 12px; margin-top: 2px;")
+        lay.addWidget(lbl_sz)
+
+        sz_row = QHBoxLayout()
+        sz_row.setSpacing(5)
+        for pct, label in [(75, "娇小 75%"), (100, "标准 100%"), (130, "大号 130%"), (165, "超大 165%")]:
+            sb = QPushButton(label)
+            sb.setObjectName("GhostBtn")
+            sb.setStyleSheet("padding: 5px 4px; font-size: 11px;")
+            sb.clicked.connect(lambda _chk, p=pct: self._select_preset_scale(p))
+            sz_row.addWidget(sb)
+            self._size_buttons[pct] = sb
+        lay.addLayout(sz_row)
+
+        # 4. Living cute behaviors & physics toy
+        lbl3 = QLabel("🐾 互动玩法")
+        lbl3.setStyleSheet("color: #FFE0A6; font-weight: 700; font-size: 12px; margin-top: 2px;")
+        lay.addWidget(lbl3)
+
+        actions_grid = QGridLayout()
+        actions_grid.setSpacing(5)
+        actions = [
+            ("💃 月下圆舞", "waltz"),
+            ("🧸 抱抱吼姆", "hug_homu"),
+            ("👋 挥手打招呼", "wave"),
+            ("🌀 优雅转圈圈", "twirl"),
+            ("🙆 伸个大懒腰", "stretch"),
+            ("🔴 玩弹跳红球", "ball"),
+            ("💃 节奏应援舞", "dance"),
+            ("🔮 今日血月占卜", "fortune"),
+            ("📅 每日誓约签到", "checkin"),
+            ("🪟 坐窗口标题栏", "perch"),
+            ("👀 屏边暗中观察", "edge_peek"),
+            ("🦋 追逐蝴蝶光点", "toy"),
+            ("🔄 水平镜像转身", "mirror"),
+            ("🐾 蹦跳散步", "toggle_patrol"),
+            ("🩸 血月狂宴", "blood_moon"),
+        ]
+        for idx, (text, key) in enumerate(actions):
+            b = QPushButton(text)
+            b.setObjectName("GhostBtn")
+            b.setStyleSheet("text-align: left; padding: 7px 10px; font-size: 11px;")
+            b.clicked.connect(lambda _chk, k=key: self._on_cute_action(k))
+            self._action_buttons[key] = (b, text)
+            if idx == len(actions) - 1 and len(actions) % 2 == 1:
+                actions_grid.addWidget(b, idx // 2, 0, 1, 2)
+            else:
+                actions_grid.addWidget(b, idx // 2, idx % 2)
+        lay.addLayout(actions_grid)
+
+        # 5. 11-Mood Live Preview Grid + Random + Expressive Lock toggle
+        mood_hdr = QHBoxLayout()
+        lbl4 = QLabel("🎭 表情实时切换")
+        lbl4.setStyleSheet("color: #FFE0A6; font-weight: 700; font-size: 12px;")
+        mood_hdr.addWidget(lbl4)
+        mood_hdr.addStretch(1)
+
+        self._mood_lock_btn = QPushButton("🔓 自动复原")
+        self._mood_lock_btn.setObjectName("GhostBtn")
+        self._mood_lock_btn.setStyleSheet("padding: 3px 8px; font-size: 11px;")
+        self._mood_lock_btn.clicked.connect(self._toggle_mood_lock_btn)
+        mood_hdr.addWidget(self._mood_lock_btn)
+        lay.addLayout(mood_hdr)
+
+        mood_grid = QGridLayout()
+        mood_grid.setSpacing(5)
+        mood_items = [
+            (PetMood.IDLE, "😊 待机"),
+            (PetMood.HAPPY, "✨ 开心"),
+            (PetMood.SHY, "😳 害羞"),
+            (PetMood.YANDERE, "🩸 血月"),
+            (PetMood.POUT, "😤 鼓嘴"),
+            (PetMood.SLEEPY, "💤 犯困"),
+            (PetMood.PAT, "💕 摸头"),
+            (PetMood.DRAG, "😭 拖拽"),
+            (PetMood.EAT, "🍰 进食"),
+            (PetMood.SIT, "🪟 晃腿"),
+            (PetMood.CHEER, "🌟 欢呼"),
+        ]
+        for i, (m, label) in enumerate(mood_items):
+            mb = QPushButton(label)
+            mb.setObjectName("GhostBtn")
+            mb.setStyleSheet("padding: 5px 4px; font-size: 11px;")
+            mb.clicked.connect(lambda _chk, mv=m.value: self._click_preview_mood(mv))
+            mood_grid.addWidget(mb, i // 4, i % 4)
+            self._mood_buttons[m.value] = mb
+
+        rnd_mood_btn = QPushButton("🎲 随机")
+        rnd_mood_btn.setObjectName("GhostBtn")
+        rnd_mood_btn.setStyleSheet("padding: 5px 4px; font-size: 11px;")
+        rnd_mood_btn.clicked.connect(self._pick_random_mood)
+        mood_grid.addWidget(rnd_mood_btn, 2, 3)
+        lay.addLayout(mood_grid)
+
+        lay.addStretch(1)
+        scroll = self._make_transparent_scroll(page)
+        outer_lay.addWidget(scroll, 1)
+        return outer
+
+    def sync_mode_states(self, patrol: bool, dance: bool, ball: bool, toy: bool) -> None:
+        flags = {
+            "toggle_patrol": patrol,
+            "dance": dance,
+            "ball": ball,
+            "toy": toy,
+        }
+        for key, active in flags.items():
+            entry = self._action_buttons.get(key)
+            if entry is None:
+                continue
+            btn, orig_label = entry
+            if active:
+                btn.setText(f"● {orig_label}")
+                btn.setStyleSheet(
+                    "background-color: rgba(212, 34, 78, 230); border: 1px solid #FFE0A6; "
+                    "text-align: left; padding: 7px 10px; font-size: 11px; font-weight: 700;"
+                )
+            else:
+                btn.setText(orig_label)
+                btn.setStyleSheet("text-align: left; padding: 7px 10px; font-size: 11px;")
+
+    def _select_preset_scale(self, pct: int) -> None:
+        self._scale_slider.setValue(pct)
+        self._highlight_size_buttons(pct)
+
+    def _highlight_size_buttons(self, pct: int) -> None:
+        for k, btn in self._size_buttons.items():
+            if abs(k - pct) <= 3:
+                btn.setStyleSheet("background-color: rgba(212, 34, 78, 230); border: 1px solid #FFE0A6; padding: 5px 4px; font-size: 11px; font-weight: 700;")
+            else:
+                btn.setStyleSheet("padding: 5px 4px; font-size: 11px;")
+
+    def sync_scale(self, scale: float) -> None:
+        pct = int(round(scale * 100))
+        self._scale_slider.blockSignals(True)
+        self._scale_slider.setValue(max(50, min(200, pct)))
+        self._scale_slider.blockSignals(False)
+        self._scale_lbl.setText(f"角色大小：{pct}%")
+        self._highlight_size_buttons(pct)
+
+    def _click_preview_mood(self, mv: str) -> None:
+        self.highlight_mood(mv)
+        if self._on_preview_mood:
+            self._on_preview_mood(mv)
+
+    def _pick_random_mood(self) -> None:
+        candidates = [m.value for m in PetMood if m.value != self._active_mood_val]
+        self._click_preview_mood(random.choice(candidates))
+
+    def highlight_mood(self, mv: str) -> None:
+        self._active_mood_val = mv
+        for k, btn in self._mood_buttons.items():
+            if k == mv:
+                btn.setStyleSheet("background-color: rgba(212, 34, 78, 230); border: 1px solid #FFE0A6; padding: 5px 4px; font-size: 11px; font-weight: 700;")
+            else:
+                btn.setStyleSheet("padding: 5px 4px; font-size: 11px;")
+
+    def _toggle_mood_lock_btn(self) -> None:
+        self._mood_locked = not self._mood_locked
+        self.set_mood_lock(self._mood_locked)
+        if self._on_toggle_mood_lock:
+            self._on_toggle_mood_lock(self._mood_locked)
+
+    def set_mood_lock(self, locked: bool) -> None:
+        self._mood_locked = bool(locked)
+        if locked:
+            self._mood_lock_btn.setText("🔒 已锁定当前表情")
+            self._mood_lock_btn.setStyleSheet("background-color: rgba(212, 34, 78, 230); border: 1px solid #FFE0A6; padding: 3px 8px; font-size: 11px; font-weight: 700;")
+        else:
+            self._mood_lock_btn.setText("🔓 自动复原")
+            self._mood_lock_btn.setStyleSheet("padding: 3px 8px; font-size: 11px;")
+
+    def _select_accessory_btn(self, aid: str) -> None:
+        self._on_set_accessory(aid)
+
+    def highlight_accessories(self, active_ids: Sequence[str]) -> None:
+        active = {str(s) for s in active_ids if s not in ("", "none", "auto")}
+        for k, btn in self._acc_buttons.items():
+            is_on = (k == "none" and not active) or (k in active)
+            if is_on:
+                btn.setStyleSheet("background-color: rgba(212, 34, 78, 230); border: 1px solid #FFE0A6; padding: 6px 4px; font-size: 11px; font-weight: 700;")
+            else:
+                btn.setStyleSheet("padding: 6px 4px; font-size: 11px;")
+
+    def highlight_accessory(self, aid: str) -> None:
+        self.highlight_accessories([aid] if aid not in ("", "none", "auto") else [])
+
+    def set_ai_mode(self, connected: bool, model: str = "") -> None:
+        if connected:
+            m = model or "Cloud AI"
+            self._ai_badge.setText(f"✦ 云端AI已连接 · {m}")
+            self._ai_badge.setStyleSheet(
+                "background: rgba(34, 62, 48, 210); border: 1px solid rgba(130, 236, 178, 150); "
+                "border-radius: 9px; padding: 4px 9px; font-size: 11px; color: #D8FFE6;"
+            )
+        else:
+            total = len(self._all_gallery_lines) or 52
+            self._ai_badge.setText(f"✦ {total}条原声离线模式 · 纯本地零联网")
+            self._ai_badge.setStyleSheet(
+                "background: rgba(52, 18, 42, 200); border: 1px solid rgba(245, 206, 138, 120); "
+                "border-radius: 9px; padding: 4px 9px; font-size: 11px; color: #FFE0A6;"
+            )
+
+    def _submit_chat(self, text: str) -> None:
+        clean = text.strip()
+        if not clean:
+            return
+        self._chat_input.clear()
+        self._on_send_chat(clean)
+
+    def append_chat_message(self, role: str, text: str) -> None:
+        frame = QFrame()
+        is_user = role == "user"
+        bg = "rgba(88, 52, 34, 180)" if is_user else "rgba(104, 22, 50, 190)"
+        border = "rgba(245, 206, 138, 145)" if is_user else "rgba(238, 66, 108, 180)"
+        frame.setStyleSheet(f"QFrame {{ background: {bg}; border: 1px solid {border}; border-radius: 11px; }}")
+        fl = QHBoxLayout(frame)
+        fl.setContentsMargins(10, 7, 10, 7)
+
+        lbl = QLabel(("你：" if is_user else "月下：") + text)
+        lbl.setWordWrap(True)
+        lbl.setStyleSheet("border: none; background: transparent; font-size: 12px;")
+        fl.addWidget(lbl, 1)
+
+        if not is_user:
+            rep = QPushButton("🔊")
+            rep.setObjectName("GhostBtn")
+            rep.setFixedSize(26, 24)
+            rep.setStyleSheet("padding: 0px; font-size: 11px;")
+            rep.clicked.connect(lambda _chk, t=text: self._on_replay_line(t))
+            fl.addWidget(rep)
+
+        count = self._chat_layout.count()
+        self._chat_layout.insertWidget(max(0, count - 1), frame)
+        while self._chat_layout.count() > 31:
+            old = self._chat_layout.takeAt(0)
+            if old.widget():
+                old.widget().deleteLater()
+        QTimer.singleShot(25, lambda: self._chat_scroll.verticalScrollBar().setValue(self._chat_scroll.verticalScrollBar().maximum()))
+
+    def _build_focus_tab(self) -> QWidget:
+        outer = QWidget()
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+        lay.setSpacing(10)
+
+        desc = QLabel("开启「誓约专注」后，月下会乖乖坐在你身边；偷懒去看视频、打游戏或聊天摸鱼时她会抓包警告哦！")
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #E2C6D2; font-size: 12px;")
+        lay.addWidget(desc)
+
+        ring_row = QHBoxLayout()
+        ring_row.addStretch(1)
+        self._focus_ring = FocusRingWidget()
+        ring_row.addWidget(self._focus_ring)
+        ring_row.addStretch(1)
+        lay.addLayout(ring_row)
+
+        presets = QHBoxLayout()
+        for mins in (15, 25, 45):
+            b = QPushButton(f"{mins} 分钟")
+            b.setObjectName("GhostBtn")
+            b.clicked.connect(lambda _chk, m=mins: self._select_focus_minutes(m))
+            presets.addWidget(b)
+            self._focus_preset_buttons[mins] = b
+        lay.addLayout(presets)
+        self._highlight_focus_presets()
+
+        actions = QHBoxLayout()
+        self._focus_start_btn = QPushButton("✦ 开启誓约专注")
+        self._focus_start_btn.clicked.connect(lambda: self._on_start_focus(self._focus_minutes))
+        actions.addWidget(self._focus_start_btn)
+
+        self._focus_stop_btn = QPushButton("提前结束")
+        self._focus_stop_btn.setObjectName("GhostBtn")
+        self._focus_stop_btn.clicked.connect(self._on_stop_focus)
+        actions.addWidget(self._focus_stop_btn)
+        lay.addLayout(actions)
+
+        # Health Water Cycle & Custom Countdown Alarm Card
+        rem_card = QFrame()
+        rem_card.setStyleSheet(
+            "QFrame { background: rgba(54, 18, 40, 190); border: 1px solid rgba(245, 206, 138, 125); border-radius: 12px; }"
+        )
+        rl = QVBoxLayout(rem_card)
+        rl.setContentsMargins(10, 8, 10, 8)
+        rl.setSpacing(6)
+
+        rl_hdr = QLabel("⏰ 定时闹钟 & 护眼喝水提醒")
+        rl_hdr.setStyleSheet("border: none; background: transparent; color: #FFE0A6; font-weight: 700; font-size: 12px;")
+        rl.addWidget(rl_hdr)
+
+        water_row = QHBoxLayout()
+        w_lbl = QLabel("定时喝水提醒：")
+        w_lbl.setStyleSheet("border: none; background: transparent; font-size: 11px;")
+        water_row.addWidget(w_lbl)
+        self._water_combo = QComboBox()
+        self._water_combo.addItem("关闭", 0)
+        self._water_combo.addItem("每 30 分钟", 30)
+        self._water_combo.addItem("每 45 分钟", 45)
+        self._water_combo.addItem("每 60 分钟", 60)
+        self._water_combo.currentIndexChanged.connect(self._on_water_combo_changed)
+        water_row.addWidget(self._water_combo, 1)
+        rl.addLayout(water_row)
+
+        alarm_row = QHBoxLayout()
+        alarm_row.setSpacing(5)
+        self._alarm_text = QLineEdit()
+        self._alarm_text.setPlaceholderText("提醒内容，如：取外卖/开会")
+        alarm_row.addWidget(self._alarm_text, 1)
+
+        self._alarm_mins = QLineEdit("15")
+        self._alarm_mins.setFixedWidth(42)
+        self._alarm_mins.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        alarm_row.addWidget(self._alarm_mins)
+
+        m_unit = QLabel("分")
+        m_unit.setStyleSheet("border: none; background: transparent; font-size: 11px;")
+        alarm_row.addWidget(m_unit)
+
+        alarm_btn = QPushButton("设定")
+        alarm_btn.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        alarm_btn.clicked.connect(self._emit_set_alarm)
+        alarm_row.addWidget(alarm_btn)
+
+        self._alarm_cancel_btn = QPushButton("取消")
+        self._alarm_cancel_btn.setObjectName("GhostBtn")
+        self._alarm_cancel_btn.setStyleSheet("padding: 5px 8px; font-size: 11px;")
+        self._alarm_cancel_btn.setEnabled(False)
+        self._alarm_cancel_btn.clicked.connect(self._emit_cancel_alarm)
+        alarm_row.addWidget(self._alarm_cancel_btn)
+        rl.addLayout(alarm_row)
+
+        self._alarm_status = QLabel("当前暂无倒计时闹钟")
+        self._alarm_status.setStyleSheet("border: none; background: transparent; color: #EAD0DC; font-size: 11px;")
+        rl.addWidget(self._alarm_status)
+        lay.addWidget(rem_card)
+
+        lay.addStretch(1)
+        scroll = self._make_transparent_scroll(page)
+        outer_lay.addWidget(scroll, 1)
+        return outer
+
+    def _on_water_combo_changed(self) -> None:
+        if self._on_set_water_reminder:
+            self._on_set_water_reminder(int(self._water_combo.currentData() or 0))
+
+    def _emit_set_alarm(self) -> None:
+        text = self._alarm_text.text().strip() or "时间到啦，人类"
+        try:
+            mins = max(1, min(480, int(self._alarm_mins.text().strip())))
+        except Exception:
+            mins = 15
+            self._alarm_mins.setText("15")
+        if self._on_set_alarm:
+            self._on_set_alarm(text, mins)
+
+    def _emit_cancel_alarm(self) -> None:
+        if self._on_cancel_alarm:
+            self._on_cancel_alarm()
+
+    def set_alarm_status(self, text: str, active: Optional[bool] = None) -> None:
+        self._alarm_status.setText(text)
+        if active is not None:
+            self._alarm_cancel_btn.setEnabled(bool(active))
+
+    def _handle_clear_chat_click(self) -> None:
+        self.clear_chat_messages()
+        if self._on_clear_chat:
+            self._on_clear_chat()
+
+    def clear_chat_messages(self) -> None:
+        while self._chat_layout.count() > 1:
+            old = self._chat_layout.takeAt(0)
+            if old.widget():
+                old.widget().deleteLater()
+
+    def _select_focus_minutes(self, mins: int) -> None:
+        self._focus_minutes = mins
+        self._highlight_focus_presets()
+        if not self._focus_active_flag:
+            self._focus_ring.set_state(FocusState(active=False, remaining_sec=mins * 60, duration_min=mins))
+
+    def _highlight_focus_presets(self) -> None:
+        for mins, btn in self._focus_preset_buttons.items():
+            if mins == self._focus_minutes:
+                btn.setStyleSheet("background-color: rgba(212, 34, 78, 225); border: 1px solid #FFE0A6; font-weight: 700;")
+            else:
+                btn.setStyleSheet("")
+
+    def update_focus(self, focus: FocusState) -> None:
+        self._focus_active_flag = bool(focus.active)
+        self._focus_ring.set_state(focus)
+        if focus.active:
+            self._focus_start_btn.setText("✦ 专注监督中...")
+            self._focus_start_btn.setEnabled(False)
+        else:
+            self._focus_start_btn.setText("✦ 开启誓约专注")
+            self._focus_start_btn.setEnabled(True)
+
+    def _build_gallery_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setSpacing(8)
+
+        card = QFrame()
+        card.setStyleSheet("QFrame { background: rgba(60, 18, 44, 190); border: 1px solid rgba(245, 206, 138, 145); border-radius: 12px; }")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(12, 10, 12, 10)
+        cl.setSpacing(6)
+
+        self._bond_title = QLabel("Lv.1 · 初遇月影")
+        self._bond_title.setStyleSheet("border: none; background: transparent; font-size: 14px; font-weight: 700; color: #FFE0A6;")
+        cl.addWidget(self._bond_title)
+
+        self._bond_bar = QProgressBar()
+        self._bond_bar.setRange(0, 100)
+        cl.addWidget(self._bond_bar)
+
+        stats_row = QHBoxLayout()
+        self._bond_stats = QLabel("好感 20 XP · 摸头 0 · 投喂 0 · 对话 0")
+        self._bond_stats.setStyleSheet("border: none; background: transparent; color: #EAD0DC; font-size: 11px;")
+        stats_row.addWidget(self._bond_stats, 1)
+
+        self._unlocked_lbl = QLabel("已解锁 0 / 52")
+        self._unlocked_lbl.setStyleSheet("border: none; background: transparent; color: #FFE0A6; font-size: 11px; font-weight: 700;")
+        stats_row.addWidget(self._unlocked_lbl)
+
+        rnd_btn = QPushButton("🎲 随机听")
+        rnd_btn.setObjectName("GhostBtn")
+        rnd_btn.setStyleSheet("padding: 3px 7px; font-size: 10px;")
+        rnd_btn.clicked.connect(self._play_random_gallery)
+        stats_row.addWidget(rnd_btn)
+
+        stp_btn = QPushButton("⏹ 停播")
+        stp_btn.setObjectName("GhostBtn")
+        stp_btn.setStyleSheet("padding: 3px 7px; font-size: 10px;")
+        stp_btn.clicked.connect(self._stop_gallery_voice)
+        stats_row.addWidget(stp_btn)
+        cl.addLayout(stats_row)
+
+        streak_row = QHBoxLayout()
+        self._streak_lbl = QLabel("🔥 连签 0 天 · 红球最高 0 连击 · 占卜 0 次")
+        self._streak_lbl.setStyleSheet("border: none; background: transparent; color: #FFE0A6; font-size: 11px;")
+        streak_row.addWidget(self._streak_lbl, 1)
+
+        self._checkin_btn = QPushButton("📅 今日签到")
+        self._checkin_btn.setObjectName("GhostBtn")
+        self._checkin_btn.setStyleSheet("padding: 3px 8px; font-size: 10px;")
+        self._checkin_btn.clicked.connect(self._trigger_daily_checkin)
+        streak_row.addWidget(self._checkin_btn)
+        cl.addLayout(streak_row)
+        lay.addWidget(card)
+
+        ach_grid = QGridLayout()
+        ach_grid.setSpacing(4)
+        badges = [
+            ("pats", "💕 温柔守护", "摸头≥10"),
+            ("feeds", "🍰 甜点投喂", "投喂≥5"),
+            ("rally", "🔴 红球大师", "接球≥5"),
+            ("fortune", "🔮 命运占卜", "占卜≥3"),
+            ("streak", "🔥 三日誓约", "连签≥3天"),
+            ("focus", "⏱ 专注同契", "专注≥1次"),
+        ]
+        for idx, (bkey, title, cond) in enumerate(badges):
+            badge = QLabel(f"{title} · {cond}")
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setStyleSheet(
+                "background: rgba(34, 16, 28, 175); border: 1px solid rgba(255, 220, 232, 35); "
+                "border-radius: 7px; padding: 3px 4px; font-size: 10px; color: #9F8A96;"
+            )
+            ach_grid.addWidget(badge, idx // 3, idx % 3)
+            self._badge_labels[bkey] = (badge, title, cond)
+        lay.addLayout(ach_grid)
+
+        # Category filter strip
+        filters = [
+            ("all", "全部"),
+            ("greet", "问候"),
+            ("interact", "互动"),
+            ("treat", "甜点/装"),
+            ("focus", "专注/窗"),
+            ("yandere", "血月"),
+            ("chat", "对话"),
+        ]
+        f_row = QHBoxLayout()
+        f_row.setSpacing(4)
+        for fkey, flabel in filters:
+            fb = QPushButton(flabel)
+            fb.setObjectName("GhostBtn")
+            fb.setStyleSheet("padding: 3px 5px; font-size: 10px;")
+            fb.clicked.connect(lambda _chk, k=fkey: self._set_gallery_filter(k))
+            f_row.addWidget(fb)
+            self._filter_buttons[fkey] = fb
+        lay.addLayout(f_row)
+
+        cont = QWidget()
+        self._gallery_layout = QVBoxLayout(cont)
+        self._gallery_layout.setContentsMargins(2, 2, 6, 2)
+        self._gallery_layout.setSpacing(6)
+        self._gallery_layout.addStretch(1)
+        scroll = self._make_transparent_scroll(cont)
+        lay.addWidget(scroll, 1)
+        self._highlight_filter_buttons()
+        return page
+
+    @staticmethod
+    def _matches_gallery_filter(cat: str, fkey: str) -> bool:
+        if fkey == "all":
+            return True
+        groups = {
+            "greet": {"greeting", "official", "bond"},
+            "interact": {"pat", "poke", "drag", "drop", "action", "toy"},
+            "treat": {"feed", "dress"},
+            "focus": {"focus", "peek", "window", "idle", "app", "care"},
+            "yandere": {"yandere"},
+            "chat": {"chat"},
+        }
+        return cat in groups.get(fkey, set())
+
+    def _set_gallery_filter(self, fkey: str) -> None:
+        self._gallery_filter = fkey
+        self._highlight_filter_buttons()
+        self._rebuild_gallery_rows()
+
+    def _highlight_filter_buttons(self) -> None:
+        for k, btn in self._filter_buttons.items():
+            if k == self._gallery_filter:
+                btn.setStyleSheet("background-color: rgba(212, 34, 78, 225); border: 1px solid #FFE0A6; padding: 3px 5px; font-size: 10px; font-weight: 700;")
+            else:
+                btn.setStyleSheet("padding: 3px 5px; font-size: 10px;")
+
+    def _play_random_gallery(self) -> None:
+        pool = [vl for vl in self._all_gallery_lines if self._matches_gallery_filter(vl.category, self._gallery_filter)]
+        if not pool:
+            pool = list(self._all_gallery_lines)
+        if pool:
+            self._on_play_gallery(random.choice(pool).id)
+
+    def _stop_gallery_voice(self) -> None:
+        if self._on_stop_voice:
+            self._on_stop_voice()
+
+    def _trigger_daily_checkin(self) -> None:
+        if self._on_daily_checkin:
+            self._on_daily_checkin()
+
+    def populate_gallery(self, lines: List[VoiceLine]) -> None:
+        self._all_gallery_lines = list(lines)
+        self._rebuild_gallery_rows()
+
+    def _rebuild_gallery_rows(self) -> None:
+        self._gallery_buttons.clear()
+        while self._gallery_layout.count() > 1:
+            item = self._gallery_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        for vl in self._all_gallery_lines:
+            if not self._matches_gallery_filter(vl.category, self._gallery_filter):
+                continue
+            mark = "✦" if vl.id in self._unlocked_ids else "▶"
+            short = vl.text if len(vl.text) <= 20 else vl.text[:19] + "…"
+            row = QPushButton(f"{mark} [{vl.mood.label_zh}] {short} ({vl.duration:.1f}s)")
+            row.setToolTip(vl.text)
+            row.setObjectName("GhostBtn")
+            row.clicked.connect(lambda _chk, lid=vl.id: self._on_play_gallery(lid))
+            self._gallery_layout.insertWidget(self._gallery_layout.count() - 1, row)
+            self._gallery_buttons[vl.id] = row
+        self._style_gallery_buttons()
+
+        total = len(self._all_gallery_lines)
+        unlocked = len([v for v in self._all_gallery_lines if v.id in self._unlocked_ids])
+        self._unlocked_lbl.setText(f"已解锁 {unlocked} / {total}")
+
+    def _style_gallery_buttons(self) -> None:
+        for lid, btn in self._gallery_buttons.items():
+            if lid == self._active_voice_id:
+                btn.setStyleSheet(
+                    "background-color: rgba(188, 28, 68, 220); border: 1px solid #FFE0A6; "
+                    "text-align: left; padding: 7px 10px; font-size: 12px; font-weight: 700;"
+                )
+            else:
+                btn.setStyleSheet("text-align: left; padding: 7px 10px; font-size: 12px;")
+
+    def set_active_voice_id(self, line_id: Optional[str]) -> None:
+        self._active_voice_id = line_id
+        self._style_gallery_buttons()
+
+    def update_bond(self, state: BondState) -> None:
+        self._bond_title.setText(f"Lv.{state.level} · 「{state.title}」")
+        span = max(1, state.next_level_xp - state.level_floor_xp)
+        pct = 100 if state.level >= 10 else int(min(100, ((state.affection_xp - state.level_floor_xp) / span) * 100))
+        self._bond_bar.setValue(pct)
+        self._bond_stats.setText(
+            f"好感 {state.affection_xp} XP · 摸头 {state.total_pats} · 投喂 {state.total_feeds} · 对话 {state.total_chats}"
+        )
+        self._streak_lbl.setText(
+            f"🔥 连签 {state.checkin_streak} 天 · 红球最高 {state.ball_best_rally} 连击 · 占卜 {state.total_fortunes} 次"
+        )
+        today_str = datetime.date.today().isoformat()
+        checked_today = state.last_checkin_date == today_str
+        self._checkin_btn.setText("✅ 今日已签" if checked_today else "📅 今日签到")
+        if checked_today:
+            self._checkin_btn.setStyleSheet(
+                "background-color: rgba(44, 96, 66, 210); border: 1px solid #9CF2C4; padding: 3px 8px; font-size: 10px; color: #E4FFF0;"
+            )
+        else:
+            self._checkin_btn.setStyleSheet("padding: 3px 8px; font-size: 10px;")
+
+        unlocked_flags = {
+            "pats": state.total_pats >= 10,
+            "feeds": state.total_feeds >= 5,
+            "rally": state.ball_best_rally >= 5,
+            "fortune": state.total_fortunes >= 3,
+            "streak": state.checkin_streak >= 3,
+            "focus": state.focus_completed >= 1,
+        }
+        for bkey, (lbl, title, cond) in self._badge_labels.items():
+            ok = unlocked_flags.get(bkey, False)
+            if ok:
+                lbl.setText(f"✦ {title}")
+                lbl.setStyleSheet(
+                    "background: rgba(154, 24, 58, 195); border: 1px solid #FFE0A6; "
+                    "border-radius: 7px; padding: 3px 4px; font-size: 10px; color: #FFE8C2; font-weight: 700;"
+                )
+            else:
+                lbl.setText(f"{title} · {cond}")
+                lbl.setStyleSheet(
+                    "background: rgba(34, 16, 28, 175); border: 1px solid rgba(255, 220, 232, 35); "
+                    "border-radius: 7px; padding: 3px 4px; font-size: 10px; color: #9F8A96;"
+                )
+
+        self._satiety_lbl.setText(f"🍰 饱食 {state.satiety}%")
+        self._satiety_bar.setValue(state.satiety)
+        self._care_mood_lbl.setText(f"💖 心情 {state.mood_score}%")
+        self._care_mood_bar.setValue(state.mood_score)
+        new_unlocked = set(state.unlocked_lines)
+        if new_unlocked != self._unlocked_ids:
+            self._unlocked_ids = new_unlocked
+            self._rebuild_gallery_rows()
+
+    def _build_settings_tab(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self._perf_hud = QLabel("资源占用：内存 -- MB · CPU --% · -- FPS · 显存 0 MB")
+        self._perf_hud.setStyleSheet(
+            "background: rgba(46, 18, 38, 215); border: 1px solid rgba(245, 206, 138, 125); "
+            "border-radius: 9px; padding: 6px 10px; color: #FFE0A6; font-size: 11px;"
+        )
+        outer.addWidget(self._perf_hud)
+
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setSpacing(8)
+
+        self._scale_lbl = QLabel("角色大小：100%")
+        lay.addWidget(self._scale_lbl)
+        self._scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self._scale_slider.setRange(50, 200)
+        self._scale_slider.valueChanged.connect(self._handle_scale_slider)
+        lay.addWidget(self._scale_slider)
+
+        self._vol_lbl = QLabel("语音与音效音量：85%")
+        lay.addWidget(self._vol_lbl)
+        self._vol_slider = QSlider(Qt.Orientation.Horizontal)
+        self._vol_slider.setRange(0, 100)
+        self._vol_slider.valueChanged.connect(self._handle_vol_slider)
+        self._vol_slider.sliderReleased.connect(self._handle_vol_release)
+        lay.addWidget(self._vol_slider)
+
+        self._chk_top = QCheckBox("始终置顶显示 (Always on Top)")
+        self._chk_spy = QCheckBox("智能前台感知 (看视频/写代码/游戏反应)")
+        self._chk_patrol = QCheckBox("允许沿着任务栏 Q 弹蹦跳散步")
+        self._chk_perch = QCheckBox("拖至窗口标题栏自动坐上栖息并跟随")
+        self._chk_peek = QCheckBox("偶尔躲在屏幕边缘「暗中观察」")
+        self._chk_gravity = QCheckBox("开启桌面物理抛起与重力弹跳")
+        self._chk_typing = QCheckBox("开启打字律动陪伴（零按键记录）")
+        self._chk_chime = QCheckBox("整点轻声语音报时")
+        self._chk_ghost = QCheckBox("鼠标穿透锁定（游戏防误触 · Ctrl+Alt+G）")
+        self._chk_autostart = QCheckBox("🚀 开机自动静默启动（无黑框）")
+        lay.addWidget(self._chk_top)
+        lay.addWidget(self._chk_spy)
+        lay.addWidget(self._chk_patrol)
+        lay.addWidget(self._chk_perch)
+        lay.addWidget(self._chk_peek)
+        lay.addWidget(self._chk_gravity)
+        lay.addWidget(self._chk_typing)
+        lay.addWidget(self._chk_chime)
+        lay.addWidget(self._chk_ghost)
+        lay.addWidget(self._chk_autostart)
+
+        lay.addWidget(QLabel("性能节能模式"))
+        self._perf_combo = QComboBox()
+        self._perf_combo.addItem("自动变频 (互动60Hz / 挂机24Hz / 离开5Hz)", PerfMode.AUTO.value)
+        self._perf_combo.addItem("极致省电 (适合核显/轻薄本: 30Hz/12Hz)", PerfMode.ECO.value)
+        self._perf_combo.addItem("满帧炫彩 (锁定60Hz丝滑特效)", PerfMode.ULTRA.value)
+        lay.addWidget(self._perf_combo)
+
+        lay.addWidget(QLabel("AI自由对话实时发声引擎"))
+        self._tts_combo = QComboBox()
+        self._tts_combo.addItem("仅本地原声克隆语音包 (默认 · 零网络零显存)", "pack_only")
+        self._tts_combo.addItem("RTX 声纹克隆 (Qwen3-TTS · 用完自动释放显存)", "gpu")
+        self._tts_combo.addItem("极速云端 TTS (0 MB VRAM · 需自定义自由对话)", "edge")
+        lay.addWidget(self._tts_combo)
+
+        lay.addWidget(QLabel("互动语音冷却"))
+        self._cooldown_combo = QComboBox()
+        for label, secs in [
+            ("关闭冷却（每次互动都说话）", 0),
+            ("30 秒", 30),
+            ("60 秒（推荐 · 温柔防刷屏）", 60),
+            ("120 秒（安静伴随）", 120),
+            ("300 秒（极简静谧）", 300),
+        ]:
+            self._cooldown_combo.addItem(label, secs)
+        lay.addWidget(self._cooldown_combo)
+
+        lay.addWidget(QLabel("AI 接口地址（留空纯离线）"))
+        self._api_url = QLineEdit()
+        self._api_url.setPlaceholderText("留空则纯离线运行，不请求外部 API")
+        lay.addWidget(self._api_url)
+
+        lay.addWidget(QLabel("API Key (留空则使用本地原声人格)"))
+        self._api_key = QLineEdit()
+        self._api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self._api_key.setPlaceholderText("sk-...")
+        lay.addWidget(self._api_key)
+
+        lay.addWidget(QLabel("对话与识屏模型"))
+        self._api_model = QLineEdit()
+        self._api_model.setPlaceholderText("可选，如 gpt-4o-mini")
+        lay.addWidget(self._api_model)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self._test_api_btn = QPushButton("✦ 测试 API 连通性")
+        self._test_api_btn.setObjectName("GhostBtn")
+        self._test_api_btn.clicked.connect(self._emit_test_api)
+        btn_row.addWidget(self._test_api_btn)
+
+        save_btn = QPushButton("✦ 保存并生效")
+        save_btn.clicked.connect(self._emit_save)
+        btn_row.addWidget(save_btn, 1)
+        lay.addLayout(btn_row)
+
+        self._api_test_status = QLabel("")
+        self._api_test_status.setWordWrap(True)
+        self._api_test_status.setStyleSheet("color: #EAD0DC; font-size: 11px;")
+        lay.addWidget(self._api_test_status)
+
+        hotkey_hint = QLabel("快捷键：Ctrl+Alt+L 显隐月下 · Ctrl+Alt+G 穿透锁定 · 滚轮缩放")
+        hotkey_hint.setStyleSheet("color: #CAA8BA; font-size: 11px;")
+        lay.addWidget(hotkey_hint)
+        lay.addStretch(1)
+
+        scroll = self._make_transparent_scroll(body)
+        outer.addWidget(scroll, 1)
+        return page
+
+    def set_autostart_state(self, enabled: bool) -> None:
+        self._chk_autostart.setChecked(bool(enabled))
+
+    def _handle_vol_slider(self, val: int) -> None:
+        self._vol_lbl.setText(f"语音与音效音量：{val}%")
+        if self._on_volume_preview:
+            self._on_volume_preview(max(0.0, min(1.0, val / 100.0)))
+
+    def _handle_vol_release(self) -> None:
+        if self._on_volume_release:
+            self._on_volume_release()
+
+    def _handle_scale_slider(self, val: int) -> None:
+        self._scale_lbl.setText(f"角色大小：{val}%")
+        self._highlight_size_buttons(val)
+        self._on_scale_preview(val / 100.0)
+
+    def load_config(self, cfg: AppConfig) -> None:
+        self.sync_scale(cfg.scale)
+        vol_pct = int(round(cfg.volume * 100))
+        self._vol_lbl.setText(f"语音与音效音量：{vol_pct}%")
+        self._vol_slider.blockSignals(True)
+        self._vol_slider.setValue(vol_pct)
+        self._vol_slider.blockSignals(False)
+        self._chk_top.setChecked(cfg.always_on_top)
+        self._chk_spy.setChecked(cfg.app_spy_enabled)
+        self._chk_patrol.setChecked(cfg.patrol_enabled)
+        self._chk_perch.setChecked(cfg.window_perch_enabled)
+        self._chk_peek.setChecked(cfg.edge_peek_enabled)
+        self._chk_gravity.setChecked(cfg.gravity_enabled)
+        self._chk_typing.setChecked(cfg.typing_react_enabled)
+        self._chk_chime.setChecked(cfg.hourly_chime_enabled)
+        self._chk_ghost.setChecked(cfg.click_through_lock)
+
+        self._water_combo.blockSignals(True)
+        for idx in range(self._water_combo.count()):
+            if self._water_combo.itemData(idx) == cfg.water_reminder_min:
+                self._water_combo.setCurrentIndex(idx)
+        self._water_combo.blockSignals(False)
+        for idx in range(self._perf_combo.count()):
+            if self._perf_combo.itemData(idx) == cfg.perf_mode:
+                self._perf_combo.setCurrentIndex(idx)
+        for idx in range(self._tts_combo.count()):
+            if self._tts_combo.itemData(idx) == cfg.tts_mode:
+                self._tts_combo.setCurrentIndex(idx)
+        for idx in range(self._cooldown_combo.count()):
+            if self._cooldown_combo.itemData(idx) == cfg.voice_cooldown_sec:
+                self._cooldown_combo.setCurrentIndex(idx)
+
+        if not self._api_url.hasFocus():
+            self._api_url.setText(cfg.api_base_url)
+        if not self._api_key.hasFocus():
+            self._api_key.setText(cfg.api_key)
+        if not self._api_model.hasFocus():
+            self._api_model.setText(cfg.model)
+
+    def update_metrics(self, rss_mb: float, cpu_pct: float, fps: int, gpu_active: bool) -> None:
+        vram_note = "按需克隆中" if gpu_active else "0 MB"
+        self._perf_hud.setText(f"资源占用：内存 {rss_mb:.1f} MB · CPU {cpu_pct:.1f}% · {fps} FPS · 显存 {vram_note}")
+
+    def _emit_test_api(self) -> None:
+        self._api_test_status.setStyleSheet("color: #FFE0A6; font-size: 11px;")
+        self._api_test_status.setText("⏳ 正在检测 API 连通性...")
+        if self._on_test_api:
+            self._on_test_api(
+                self._api_url.text().strip(),
+                self._api_key.text().strip(),
+                self._api_model.text().strip(),
+            )
+
+    def set_api_test_result(self, ok: bool, msg: str) -> None:
+        self._api_test_status.setStyleSheet(f"color: {'#9CF2C4' if ok else '#FF96A8'}; font-size: 11px;")
+        self._api_test_status.setText(msg)
+
+    def _emit_save(self) -> None:
+        if self._on_set_autostart:
+            self._on_set_autostart(self._chk_autostart.isChecked())
+        cd_val = self._cooldown_combo.currentData()
+        self._on_save_config(
+            {
+                "scale": round(self._scale_slider.value() / 100.0, 2),
+                "volume": round(self._vol_slider.value() / 100.0, 2),
+                "always_on_top": self._chk_top.isChecked(),
+                "app_spy_enabled": self._chk_spy.isChecked(),
+                "patrol_enabled": self._chk_patrol.isChecked(),
+                "window_perch_enabled": self._chk_perch.isChecked(),
+                "edge_peek_enabled": self._chk_peek.isChecked(),
+                "gravity_enabled": self._chk_gravity.isChecked(),
+                "typing_react_enabled": self._chk_typing.isChecked(),
+                "hourly_chime_enabled": self._chk_chime.isChecked(),
+                "click_through_lock": self._chk_ghost.isChecked(),
+                "water_reminder_min": int(self._water_combo.currentData() or 0),
+                "voice_cooldown_sec": int(60 if cd_val is None else cd_val),
+                "perf_mode": self._perf_combo.currentData(),
+                "tts_mode": self._tts_combo.currentData(),
+                "api_base_url": self._api_url.text().strip(),
+                "api_key": self._api_key.text().strip(),
+                "model": self._api_model.text().strip(),
+                "vision_model": self._api_model.text().strip(),
+            }
+        )
+
+    def switch_tab(self, key: str) -> None:
+        order = {"chat": 0, "cute": 1, "focus": 2, "gallery": 3, "settings": 4}
+        self._stack.setCurrentIndex(order.get(key, 0))
+        for k, btn in self._tab_buttons.items():
+            if k == key:
+                btn.setStyleSheet("background-color: rgba(212, 34, 78, 230); border: 1px solid #FFE0A6; padding: 5px 6px; font-size: 12px; font-weight: 700;")
+            else:
+                btn.setStyleSheet("padding: 5px 6px; font-size: 12px;")
+
+    def show_beside(self, pet_rect: QRectF, screen_geo: QRectF, tab_key: Optional[str] = None) -> None:
+        if tab_key:
+            self.switch_tab(tab_key)
+        if pet_rect.center().x() > screen_geo.center().x():
+            x = int(pet_rect.left() - self.width() + 12)
+        else:
+            x = int(pet_rect.right() - 12)
+        y = int(pet_rect.bottom() - self.height() - 10)
+        x = int(max(screen_geo.left() + 8, min(screen_geo.right() - self.width() - 8, x)))
+        y = int(max(screen_geo.top() + 8, min(screen_geo.bottom() - self.height() - 8, y)))
+        self.move(x, y)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() <= 46:
+            self._drag_offset = event.globalPosition() - QPointF(self.pos())
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        if self._drag_offset is not None:
+            pos = event.globalPosition() - self._drag_offset
+            self.move(int(pos.x()), int(pos.y()))
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        self._drag_offset = None
+
+    def keyPressEvent(self, event) -> None:  # type: ignore[override]
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        disable_win11_dwm_frame(self)
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if self.width() != self._target_w or self.height() != self._target_h:
+            enforce_fixed_widget_size(self, self._target_w, self._target_h)
+            QTimer.singleShot(0, lambda: enforce_fixed_widget_size(self, self._target_w, self._target_h))
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        paint_gothic_card(p, QRectF(2, 8, self.width() - 4, self.height() - 10), radius=18.0, show_bow=True)
+        p.end()
