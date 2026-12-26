@@ -1,35 +1,45 @@
-"""Custom Pillow-rendered crimson crescent moon system tray controller."""
+"""Custom Qt-rendered crimson crescent moon system tray controller."""
 
 from __future__ import annotations
 
 from typing import Callable, Optional
 
-from PIL import Image, ImageDraw
-from PyQt6.QtGui import QAction, QIcon, QImage, QPixmap
+from PyQt6.QtCore import QRectF, Qt
+from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import QMenu, QSystemTrayIcon
 
 
 def _build_crimson_moon_icon() -> QIcon:
     size = 64
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-    # Outer deep crimson velvet medallion
-    draw.ellipse([3, 3, 60, 60], fill=(22, 10, 22, 255), outline=(228, 42, 82, 255), width=3)
-    draw.ellipse([7, 7, 56, 56], outline=(235, 195, 122, 190), width=1)
+    # Outer deep crimson velvet medallion + champagne-gold inner ring
+    p.setBrush(QColor(22, 10, 22, 255))
+    p.setPen(QPen(QColor(228, 42, 82, 255), 3.0))
+    p.drawEllipse(QRectF(3.0, 3.0, 57.0, 57.0))
 
-    # Crescent moon shape (outer rose-crimson circle minus offset dark circle)
-    moon = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    mdraw = ImageDraw.Draw(moon)
-    mdraw.ellipse([14, 13, 50, 49], fill=(242, 62, 98, 255))
-    mdraw.ellipse([23, 10, 56, 43], fill=(0, 0, 0, 0))
-    img.alpha_composite(moon)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(QColor(235, 195, 122, 190), 1.0))
+    p.drawEllipse(QRectF(7.0, 7.0, 49.0, 49.0))
+
+    # Crescent moon shape (outer rose-crimson circle minus offset circle)
+    outer = QPainterPath()
+    outer.addEllipse(QRectF(14.0, 13.0, 36.0, 36.0))
+    cut = QPainterPath()
+    cut.addEllipse(QRectF(23.0, 10.0, 33.0, 33.0))
+    crescent = outer.subtracted(cut)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(242, 62, 98, 255))
+    p.drawPath(crescent)
 
     # Tiny gold star glint
-    draw.ellipse([40, 17, 45, 22], fill=(248, 218, 148, 255))
-
-    qimg = QImage(img.tobytes("raw", "RGBA"), size, size, QImage.Format.Format_RGBA8888).copy()
-    return QIcon(QPixmap.fromImage(qimg))
+    p.setBrush(QColor(248, 218, 148, 255))
+    p.drawEllipse(QRectF(40.0, 17.0, 5.0, 5.0))
+    p.end()
+    return QIcon(pm)
 
 
 class PetTray(QSystemTrayIcon):
@@ -52,6 +62,11 @@ class PetTray(QSystemTrayIcon):
         on_draw_fortune: Optional[Callable[[], None]] = None,
         on_wave: Optional[Callable[[], None]] = None,
         on_twirl: Optional[Callable[[], None]] = None,
+        on_toggle_laser: Optional[Callable[[], None]] = None,
+        on_open_minigame: Optional[Callable[[], None]] = None,
+        on_check_update: Optional[Callable[[], None]] = None,
+        on_set_weather_mode: Optional[Callable[[str], None]] = None,
+        on_toggle_badminton: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(_build_crimson_moon_icon())
         self.setToolTip("月下誓约 · 予爱以心")
@@ -83,6 +98,8 @@ class PetTray(QSystemTrayIcon):
         _add("🩸 血月狂宴 Overdrive", on_blood_moon)
         if on_toggle_toy is not None:
             _add("🦋 逗月下玩 (蝴蝶光点)", on_toggle_toy)
+        if on_toggle_laser is not None:
+            _add("🔴 激光笔逗月下", on_toggle_laser)
         if on_toggle_ball is not None:
             _add("🔴 玩弹跳红球", on_toggle_ball)
         if on_toggle_dance is not None:
@@ -93,6 +110,35 @@ class PetTray(QSystemTrayIcon):
             _add("🌀 优雅转圈圈", on_twirl)
         if on_draw_fortune is not None:
             _add("🔮 今日血月占卜", on_draw_fortune)
+
+        if on_toggle_badminton is not None or on_open_minigame is not None:
+            games_menu = menu.addMenu("🎮 游乐厅")
+            games_menu.setStyleSheet(menu.styleSheet())
+            if on_toggle_badminton is not None:
+                g_bd = QAction("🏸 桌面羽毛球（吼姆 vs 月下）", games_menu)
+                g_bd.triggered.connect(on_toggle_badminton)
+                games_menu.addAction(g_bd)
+            if on_open_minigame is not None:
+                g_mg = QAction("✊ 猜拳 / 快问快答", games_menu)
+                g_mg.triggered.connect(on_open_minigame)
+                games_menu.addAction(g_mg)
+
+        self._weather_actions: dict[str, QAction] = {}
+        if on_set_weather_mode is not None:
+            weather_menu = menu.addMenu("🌦️ 天气特效")
+            weather_menu.setStyleSheet(menu.styleSheet())
+            for label, mode in [
+                ("🌐 自动实时天气", "auto"),
+                ("☀️ 晴朗微风", "clear"),
+                ("🌧 下雨撑伞", "rain"),
+                ("❄️ 下雪微雪", "snow"),
+                ("🚫 关闭天气特效", "off"),
+            ]:
+                w_act = QAction(label, weather_menu)
+                w_act.setCheckable(True)
+                w_act.triggered.connect(lambda _chk=False, m=mode: on_set_weather_mode(m))
+                weather_menu.addAction(w_act)
+                self._weather_actions[mode] = w_act
 
         if on_set_scale is not None:
             size_menu = menu.addMenu("📏 角色大小")
@@ -117,6 +163,8 @@ class PetTray(QSystemTrayIcon):
             menu.addAction(self._act_ghost)
 
         menu.addSeparator()
+        if on_check_update is not None:
+            _add("🔄 检查 GitHub 更新", on_check_update)
         self._act_mute = QAction("🔇 静音模式", menu)
         self._act_mute.setCheckable(True)
         self._act_mute.triggered.connect(lambda _chk=False: on_toggle_mute())
@@ -136,3 +184,10 @@ class PetTray(QSystemTrayIcon):
             self._act_ghost.blockSignals(True)
             self._act_ghost.setChecked(locked)
             self._act_ghost.blockSignals(False)
+
+    def sync_weather_mode(self, mode: str) -> None:
+        clean = str(mode or "auto").strip().lower()
+        for key, act in self._weather_actions.items():
+            act.blockSignals(True)
+            act.setChecked(key == clean)
+            act.blockSignals(False)

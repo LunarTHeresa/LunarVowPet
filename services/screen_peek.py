@@ -6,14 +6,14 @@ import base64
 import io
 from typing import Tuple
 
-from PIL import Image, ImageGrab
-
 from core.models import DesktopSnapshot
 from services.window_watcher import capture_desktop_snapshot
 
 
 def capture_screen_jpeg(max_width: int = 1024) -> Tuple[str, DesktopSnapshot]:
     """Capture desktop screen, resize to max_width, and return (base64_jpeg, snapshot)."""
+    from PIL import Image, ImageGrab
+
     snap = capture_desktop_snapshot()
     img = ImageGrab.grab()
     w, h = img.size

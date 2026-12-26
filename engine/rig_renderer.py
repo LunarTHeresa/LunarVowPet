@@ -9,15 +9,18 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import QColor, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 
 from core.models import AccessoryId, PetMood
 from core.paths import RESOURCE_ROOT
-from engine.accessories import paint_head_accessories
+from engine.accessories import paint_head_accessories, paint_luna_racket
 from engine.animator import RenderPose
 
 DEFAULT_RIG_DIR = RESOURCE_ROOT / "assets" / "rig"
 DEFAULT_HOMU_PATH = RESOURCE_ROOT / "assets" / "accessories" / "homu_plush.png"
+DEFAULT_UMBRELLA_PATH = RESOURCE_ROOT / "assets" / "accessories" / "gothic_umbrella.png"
+DEFAULT_UMBRELLA_FRONT_PATH = RESOURCE_ROOT / "assets" / "accessories" / "gothic_umbrella_front.png"
+DEFAULT_UMBRELLA_BACK_PATH = RESOURCE_ROOT / "assets" / "accessories" / "gothic_umbrella_back.png"
 
 
 @dataclass
@@ -25,6 +28,11 @@ class _RigPart:
     pixmap: QPixmap
     pivot_canvas: QPointF
     pivot_local: QPointF
+    orig_w: float
+    orig_h: float
+    src_rect: QRectF
+    dst_rect: QRectF
+    file_path: pathlib.Path
 
 
 class ChibiRigRenderer:
@@ -60,8 +68,15 @@ class ChibiRigRenderer:
         self._meta: dict = {}
         self._homu_pm: Optional[QPixmap] = None
         self._homu_loaded: bool = False
+        self._umbrella_pm: Optional[QPixmap] = None
+        self._umbrella_loaded: bool = False
+        self._umbrella_front_pm: Optional[QPixmap] = None
+        self._umbrella_back_pm: Optional[QPixmap] = None
+        self._umbrella_layers_loaded: bool = False
         self._cache_w: float = 560.0
         self._cache_h: float = 700.0
+        self._mipmap_ratio: float = 1.0
+        self._side_loaded: bool = False
         self.ready: bool = False
         self.has_side_rig: bool = False
         self._load()
@@ -75,22 +90,123 @@ class ChibiRigRenderer:
                     self._homu_pm = pm
         return self._homu_pm
 
-    def _load_part_entry(self, info: Optional[dict]) -> Optional[_RigPart]:
-        if not info:
-            return None
-        fp = self._dir / info["file"]
+    def _get_umbrella_pixmap(self) -> Optional[QPixmap]:
+        if not self._umbrella_loaded:
+            self._umbrella_loaded = True
+            if DEFAULT_UMBRELLA_PATH.exists():
+                pm = QPixmap(str(DEFAULT_UMBRELLA_PATH))
+                if not pm.isNull():
+                    self._umbrella_pm = pm
+        return self._umbrella_pm
+
+    def _get_umbrella_layers(self) -> tuple[Optional[QPixmap], Optional[QPixmap]]:
+        if not self._umbrella_layers_loaded:
+            self._umbrella_layers_loaded = True
+            if DEFAULT_UMBRELLA_FRONT_PATH.exists():
+                pf = QPixmap(str(DEFAULT_UMBRELLA_FRONT_PATH))
+                if not pf.isNull():
+                    self._umbrella_front_pm = pf
+            if DEFAULT_UMBRELLA_BACK_PATH.exists():
+                pb = QPixmap(str(DEFAULT_UMBRELLA_BACK_PATH))
+                if not pb.isNull():
+                    self._umbrella_back_pm = pb
+        if self._umbrella_front_pm is not None and self._umbrella_back_pm is not None:
+            return self._umbrella_front_pm, self._umbrella_back_pm
+        return None, self._get_umbrella_pixmap()
+
+    def _draw_gothic_umbrella(
+        self,
+        painter: QPainter,
+        pose: RenderPose,
+        upper_dy: float,
+        side: bool = False,
+        layer: str = "back",
+    ) -> None:
+        """Render split 2-layer chibi gothic parasol (back=underside+pole behind Luna, front=dome+bow over crown)."""
+        front_pm, back_pm = self._get_umbrella_layers()
+        pm = front_pm if layer == "front" else back_pm
+        if pm is None:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        if side:
+            target_h = 520.0
+            ax = 316.0 + pose.head_dx * 0.4
+            ay = 406.0 + upper_dy
+            rot_deg = 10.0 + math.sin(pose.time_sec * 2.4) * 1.8
+        else:
+            target_h = 545.0
+            ax = 376.0 + pose.head_dx * 0.4
+            ay = 408.0 + upper_dy
+            rot_deg = -14.5 + math.sin(pose.time_sec * 2.2) * 1.8
+        scale_u = target_h / max(1.0, float(pm.height()))
+        draw_w = pm.width() * scale_u
+        grip_x = draw_w * 0.50
+        grip_y = target_h * 0.87
+        painter.translate(ax, ay)
+        painter.rotate(rot_deg)
+        dst = QRectF(-grip_x, -grip_y, draw_w, target_h)
+        painter.drawPixmap(dst, pm, QRectF(0.0, 0.0, float(pm.width()), float(pm.height())))
+        painter.restore()
+
+    @staticmethod
+    def _tier_ratio_for(scale: float, dpr: float) -> float:
+        eff = max(0.25, float(scale) * max(1.0, float(dpr)))
+        if eff <= 0.78:
+            return 0.5
+        if eff <= 1.25:
+            return 0.75
+        return 1.0
+
+    def _build_part(self, fp: pathlib.Path, pc: Sequence[float], pl: Sequence[float]) -> Optional[_RigPart]:
         if not fp.exists():
             return None
-        pm = QPixmap(str(fp))
+        qimg = QImage(str(fp))
+        if qimg.isNull():
+            return None
+        orig_w = float(qimg.width())
+        orig_h = float(qimg.height())
+        ratio = self._mipmap_ratio
+        if ratio < 0.999:
+            tw = max(1, int(round(orig_w * ratio)))
+            th = max(1, int(round(orig_h * ratio)))
+            qimg = qimg.scaled(tw, th, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        pm = QPixmap.fromImage(qimg)
         if pm.isNull():
             return None
-        pc = info["pivot_canvas"]
-        pl = info["pivot_local"]
+        pl_x = float(pl[0])
+        pl_y = float(pl[1])
         return _RigPart(
             pixmap=pm,
             pivot_canvas=QPointF(float(pc[0]), float(pc[1])),
-            pivot_local=QPointF(float(pl[0]), float(pl[1])),
+            pivot_local=QPointF(pl_x, pl_y),
+            orig_w=orig_w,
+            orig_h=orig_h,
+            src_rect=QRectF(0.0, 0.0, float(pm.width()), float(pm.height())),
+            dst_rect=QRectF(-pl_x, -pl_y, orig_w, orig_h),
+            file_path=fp,
         )
+
+    def _load_part_entry(self, info: Optional[dict]) -> Optional[_RigPart]:
+        if not info:
+            return None
+        return self._build_part(self._dir / info["file"], info["pivot_canvas"], info["pivot_local"])
+
+    def set_render_scale(self, scale: float, dpr: float = 1.0) -> None:
+        """Select optimal mipmap tier (0.5 / 0.75 / 1.0) and refresh loaded parts only on tier transitions."""
+        new_ratio = self._tier_ratio_for(scale, dpr)
+        if abs(new_ratio - self._mipmap_ratio) < 1e-3:
+            return
+        self._mipmap_ratio = new_ratio
+        for bucket in (self._parts, self._heads, self._side_parts, self._side_heads):
+            for key, part in list(bucket.items()):
+                rebuilt = self._build_part(
+                    part.file_path,
+                    (part.pivot_canvas.x(), part.pivot_canvas.y()),
+                    (part.pivot_local.x(), part.pivot_local.y()),
+                )
+                if rebuilt is not None:
+                    bucket[key] = rebuilt
 
     def _load(self) -> None:
         meta_path = self._dir / "rig_meta.json"
@@ -113,31 +229,44 @@ class ChibiRigRenderer:
             self._ensure_head("idle")
             self.ready = "idle" in self._heads
 
+            # Verify side-profile files exist without decoding PNGs until walking occurs
             side_meta = self._meta.get("side_parts", {})
             side_ok = bool(side_meta)
-            for key in self._SIDE_BODY_KEYS:
-                part = self._load_part_entry(side_meta.get(key))
-                if part is None:
-                    side_ok = False
-                    break
-                self._side_parts[key] = part
-            for opt_key in (
-                "leg_front_upper_side",
-                "leg_front_lower_side",
-                "leg_back_upper_side",
-                "leg_back_lower_side",
-                "arm_front_upper_side",
-                "arm_front_lower_side",
-            ):
-                opt_part = self._load_part_entry(side_meta.get(opt_key))
-                if opt_part is not None:
-                    self._side_parts[opt_key] = opt_part
             if side_ok:
-                self._ensure_side_head("idle")
-                side_ok = "idle" in self._side_heads
+                for key in (*self._SIDE_BODY_KEYS, "head_side_idle"):
+                    info = side_meta.get(key)
+                    if not info or not (self._dir / info["file"]).exists():
+                        side_ok = False
+                        break
             self.has_side_rig = side_ok
         except Exception:
             self.ready = False
+            self.has_side_rig = False
+
+    def _ensure_side_rig_loaded(self) -> None:
+        if self._side_loaded or not self.has_side_rig:
+            return
+        self._side_loaded = True
+        side_meta = self._meta.get("side_parts", {})
+        for key in self._SIDE_BODY_KEYS:
+            part = self._load_part_entry(side_meta.get(key))
+            if part is None:
+                self.has_side_rig = False
+                return
+            self._side_parts[key] = part
+        for opt_key in (
+            "leg_front_upper_side",
+            "leg_front_lower_side",
+            "leg_back_upper_side",
+            "leg_back_lower_side",
+            "arm_front_upper_side",
+            "arm_front_lower_side",
+        ):
+            opt_part = self._load_part_entry(side_meta.get(opt_key))
+            if opt_part is not None:
+                self._side_parts[opt_key] = opt_part
+        self._ensure_side_head("idle")
+        if "idle" not in self._side_heads:
             self.has_side_rig = False
 
     def _ensure_head(self, key: str) -> Optional[_RigPart]:
@@ -149,6 +278,8 @@ class ChibiRigRenderer:
         return part
 
     def _ensure_side_head(self, key: str) -> Optional[_RigPart]:
+        if not self._side_loaded:
+            self._ensure_side_rig_loaded()
         if key in self._side_heads:
             return self._side_heads[key]
         part = self._load_part_entry(self._meta.get("side_parts", {}).get(f"head_side_{key}"))
@@ -176,6 +307,12 @@ class ChibiRigRenderer:
                 return part
         return self._ensure_side_head("idle")
 
+    def _blit_part(self, painter: QPainter, part: _RigPart) -> None:
+        if self._mipmap_ratio >= 0.999:
+            painter.drawPixmap(part.dst_rect.topLeft(), part.pixmap)
+        else:
+            painter.drawPixmap(part.dst_rect, part.pixmap, part.src_rect)
+
     def _draw_part(
         self,
         painter: QPainter,
@@ -197,7 +334,7 @@ class ChibiRigRenderer:
             painter.rotate(deg)
         if abs(sy - 1.0) > 1e-3:
             painter.scale(1.0, sy)
-        painter.drawPixmap(QPointF(-part.pivot_local.x(), -part.pivot_local.y()), part.pixmap)
+        self._blit_part(painter, part)
         painter.restore()
 
     def _draw_rel(
@@ -223,13 +360,23 @@ class ChibiRigRenderer:
         dy: float = 0.0,
         sy: float = 1.0,
         origin_ref: Optional[QPointF] = None,
+        racket_smash_glow: Optional[float] = None,
     ) -> None:
         """Render 2-segment side limb (hip/shoulder -> knee/elbow) with seamless fallback."""
         up = self._side_parts.get(upper_key)
         lo = self._side_parts.get(lower_key)
         ref = origin_ref or QPointF(0.0, 0.0)
         if up is None or lo is None:
-            self._draw_part(painter, self._side_parts.get(fallback_key), ref, deg=hip_deg, dy=dy, sy=sy)
+            fb = self._side_parts.get(fallback_key)
+            if fb is not None and racket_smash_glow is not None:
+                painter.save()
+                painter.translate(fb.pivot_canvas.x() - ref.x(), fb.pivot_canvas.y() - ref.y() + dy)
+                painter.rotate(hip_deg)
+                painter.translate(8.0, 104.0)
+                painter.rotate(88.0)
+                paint_luna_racket(painter, scale_unit=1.18, smash_glow=racket_smash_glow)
+                painter.restore()
+            self._draw_part(painter, fb, ref, deg=hip_deg, dy=dy, sy=sy)
             return
         painter.save()
         painter.translate(up.pivot_canvas.x() - ref.x(), up.pivot_canvas.y() - ref.y() + dy)
@@ -237,11 +384,17 @@ class ChibiRigRenderer:
             painter.rotate(hip_deg)
         if abs(sy - 1.0) > 1e-3:
             painter.scale(1.0, sy)
-        painter.drawPixmap(QPointF(-up.pivot_local.x(), -up.pivot_local.y()), up.pixmap)
+        self._blit_part(painter, up)
         painter.translate(lo.pivot_canvas.x() - up.pivot_canvas.x(), lo.pivot_canvas.y() - up.pivot_canvas.y())
         if abs(joint_deg) > 1e-3:
             painter.rotate(joint_deg)
-        painter.drawPixmap(QPointF(-lo.pivot_local.x(), -lo.pivot_local.y()), lo.pixmap)
+        if racket_smash_glow is not None:
+            painter.save()
+            painter.translate(8.0, 62.0)
+            painter.rotate(88.0)
+            paint_luna_racket(painter, scale_unit=1.18, smash_glow=racket_smash_glow)
+            painter.restore()
+        self._blit_part(painter, lo)
         painter.restore()
 
     def _draw_homu_plush(self, painter: QPainter, cx_rel: float, cy_rel: float, pose: RenderPose, side: bool = False) -> None:
@@ -312,15 +465,26 @@ class ChibiRigRenderer:
         curr_key: str,
         prev_key: Optional[str],
         upper_dy: float,
+        weather_effect: str = "clear",
     ) -> None:
+        self._ensure_side_rig_loaded()
+        if not self.has_side_rig:
+            return
         torso_part = self._side_parts["torso_side"]
         torso_pivot = torso_part.pivot_canvas
         curr_head = self._resolve_side_head(curr_key)
         prev_head = self._resolve_side_head(prev_key) if prev_key is not None else None
         zero_pt = QPointF(0.0, 0.0)
         show_homu = ((AccessoryId.HOMU_PLUSH in active_accs) or pose.is_hugging_homu) and pose.allow_homu
+        show_umbrella = (
+            weather_effect == "rain"
+            and abs(pose.air_tilt_deg) < 1.0
+            and pose.curr_mood != PetMood.DRAG
+        )
 
-        # 1. Head-locked twin-tails behind shoulders/head
+        # 1. Parasol back interior + shaft & head-locked twin-tails behind shoulders/torso
+        if show_umbrella:
+            self._draw_gothic_umbrella(painter, pose, upper_dy, side=True, layer="back")
         if curr_head is not None:
             head_pivot = curr_head.pivot_canvas
             painter.save()
@@ -373,7 +537,7 @@ class ChibiRigRenderer:
         painter.translate(torso_pivot.x(), torso_pivot.y() + upper_dy)
         if abs(pose.side_torso_rot_deg) > 1e-3:
             painter.rotate(pose.side_torso_rot_deg)
-        painter.drawPixmap(QPointF(-torso_part.pivot_local.x(), -torso_part.pivot_local.y()), torso_part.pixmap)
+        self._blit_part(painter, torso_part)
         if show_homu:
             self._draw_homu_plush(painter, 48.0, -44.0, pose, side=True)
         self._draw_articulated_side_limb(
@@ -384,6 +548,7 @@ class ChibiRigRenderer:
             hip_deg=pose.side_arm_front_deg,
             joint_deg=pose.side_elbow_front_deg,
             origin_ref=torso_pivot,
+            racket_smash_glow=pose.racket_smash_glow if pose.holding_racket else None,
         )
 
         if curr_head is not None:
@@ -395,15 +560,14 @@ class ChibiRigRenderer:
             )
             if abs(pose.side_head_rot_deg) > 1e-3:
                 painter.rotate(pose.side_head_rot_deg)
-            dst_pos = QPointF(-curr_head.pivot_local.x(), -curr_head.pivot_local.y())
             if prev_head is not None:
                 painter.setOpacity(1.0)
-                painter.drawPixmap(QPointF(-prev_head.pivot_local.x(), -prev_head.pivot_local.y()), prev_head.pixmap)
+                self._blit_part(painter, prev_head)
                 painter.setOpacity(max(0.0, min(1.0, pose.blend)))
-                painter.drawPixmap(dst_pos, curr_head.pixmap)
+                self._blit_part(painter, curr_head)
             else:
                 painter.setOpacity(1.0)
-                painter.drawPixmap(dst_pos, curr_head.pixmap)
+                self._blit_part(painter, curr_head)
             painter.setOpacity(1.0)
 
             head_only = [a for a in active_accs if a not in (AccessoryId.NONE, AccessoryId.HOMU_PLUSH)]
@@ -425,6 +589,8 @@ class ChibiRigRenderer:
                 )
             painter.restore()
         painter.restore()
+        if show_umbrella:
+            self._draw_gothic_umbrella(painter, pose, upper_dy, side=True, layer="front")
 
     def paint_rig(
         self,
@@ -436,6 +602,7 @@ class ChibiRigRenderer:
         facing_left: bool = False,
         mouth_open: bool = False,
         blink_amount: float = 0.0,
+        weather_effect: str = "clear",
     ) -> None:
         """Render complete hierarchical 9-bone rig inside sprite rect `sr`."""
         if not self.ready:
@@ -487,13 +654,32 @@ class ChibiRigRenderer:
 
         upper_dy = pose.body_dy * 2.0
         if self.has_side_rig and pose.walk_side_blend >= 0.45:
-            prev_k = pose.prev_mood.value if pose.blend < 0.99 and pose.prev_mood != pose.curr_mood else None
-            self._paint_side_layers(painter, pose, active_accs, curr_key, prev_k, upper_dy)
-            painter.restore()
-            return
+            self._ensure_side_rig_loaded()
+            if self.has_side_rig:
+                prev_k = pose.prev_mood.value if pose.blend < 0.99 and pose.prev_mood != pose.curr_mood else None
+                self._paint_side_layers(
+                    painter,
+                    pose,
+                    active_accs,
+                    curr_key,
+                    prev_k,
+                    upper_dy,
+                    weather_effect=weather_effect,
+                )
+                painter.restore()
+                return
 
         zero_pt = QPointF(0.0, 0.0)
         show_homu = ((AccessoryId.HOMU_PLUSH in active_accs) or pose.is_hugging_homu) and pose.allow_homu
+        show_umbrella = (
+            weather_effect == "rain"
+            and abs(pose.air_tilt_deg) < 1.0
+            and pose.curr_mood != PetMood.DRAG
+        )
+
+        # 0. Chibi gothic parasol back underside + extended pole behind hair & right arm
+        if show_umbrella:
+            self._draw_gothic_umbrella(painter, pose, upper_dy, side=False, layer="back")
 
         # 1. Back Pass — Twin-tails rendered as children of upper_body -> head so they lock onto head rotation!
         if curr_head is not None:
@@ -525,13 +711,31 @@ class ChibiRigRenderer:
         if abs(pose.torso_rot_deg) > 1e-3:
             painter.rotate(pose.torso_rot_deg)
 
-        painter.drawPixmap(QPointF(-torso_part.pivot_local.x(), -torso_part.pivot_local.y()), torso_part.pixmap)
+        self._blit_part(painter, torso_part)
 
         if show_homu:
             self._draw_rel(painter, "arm_right", torso_pivot, deg=pose.arm_right_deg, dx=pose.arm_right_dx * 2.0, dy=pose.arm_right_dy * 2.0)
         else:
             self._draw_rel(painter, "arm_left", torso_pivot, deg=pose.arm_left_deg, dx=pose.arm_left_dx * 2.0, dy=pose.arm_left_dy * 2.0)
-            self._draw_rel(painter, "arm_right", torso_pivot, deg=pose.arm_right_deg, dx=pose.arm_right_dx * 2.0, dy=pose.arm_right_dy * 2.0)
+            if pose.holding_racket:
+                arm_r = self._parts.get("arm_right")
+                if arm_r is not None:
+                    painter.save()
+                    painter.translate(
+                        arm_r.pivot_canvas.x() - torso_pivot.x() + pose.arm_right_dx * 2.0,
+                        arm_r.pivot_canvas.y() - torso_pivot.y() + pose.arm_right_dy * 2.0,
+                    )
+                    if abs(pose.arm_right_deg) > 1e-3:
+                        painter.rotate(pose.arm_right_deg)
+                    painter.save()
+                    painter.translate(52.0, 92.0)
+                    painter.rotate(84.0)
+                    paint_luna_racket(painter, scale_unit=1.22, smash_glow=pose.racket_smash_glow)
+                    painter.restore()
+                    self._blit_part(painter, arm_r)
+                    painter.restore()
+            else:
+                self._draw_rel(painter, "arm_right", torso_pivot, deg=pose.arm_right_deg, dx=pose.arm_right_dx * 2.0, dy=pose.arm_right_dy * 2.0)
 
         if curr_head is not None:
             head_pivot = curr_head.pivot_canvas
@@ -542,15 +746,14 @@ class ChibiRigRenderer:
             )
             if abs(pose.head_rot_deg) > 1e-3:
                 painter.rotate(pose.head_rot_deg)
-            dst_pos = QPointF(-curr_head.pivot_local.x(), -curr_head.pivot_local.y())
             if prev_head is not None:
                 painter.setOpacity(1.0)
-                painter.drawPixmap(QPointF(-prev_head.pivot_local.x(), -prev_head.pivot_local.y()), prev_head.pixmap)
+                self._blit_part(painter, prev_head)
                 painter.setOpacity(max(0.0, min(1.0, pose.blend)))
-                painter.drawPixmap(dst_pos, curr_head.pixmap)
+                self._blit_part(painter, curr_head)
             else:
                 painter.setOpacity(1.0)
-                painter.drawPixmap(dst_pos, curr_head.pixmap)
+                self._blit_part(painter, curr_head)
             painter.setOpacity(1.0)
 
             head_only = [a for a in active_accs if a not in (AccessoryId.NONE, AccessoryId.HOMU_PLUSH)]
@@ -575,4 +778,6 @@ class ChibiRigRenderer:
             self._draw_rel(painter, "arm_left", torso_pivot, deg=pose.arm_left_deg, dx=pose.arm_left_dx * 2.0, dy=pose.arm_left_dy * 2.0)
 
         painter.restore()
+        if show_umbrella:
+            self._draw_gothic_umbrella(painter, pose, upper_dy, side=False, layer="front")
         painter.restore()

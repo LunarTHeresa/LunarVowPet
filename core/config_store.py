@@ -205,7 +205,16 @@ class ConfigStore:
                 last_checkin_date=self._state.last_checkin_date,
                 checkin_streak=self._state.checkin_streak,
                 ball_best_rally=self._state.ball_best_rally,
+                badminton_best_rally=self._state.badminton_best_rally,
+                badminton_wins=self._state.badminton_wins,
+                badminton_losses=self._state.badminton_losses,
                 total_fortunes=self._state.total_fortunes,
+                last_festival_key=self._state.last_festival_key,
+                rps_wins=self._state.rps_wins,
+                rps_losses=self._state.rps_losses,
+                rps_draws=self._state.rps_draws,
+                quiz_correct=self._state.quiz_correct,
+                quiz_total=self._state.quiz_total,
                 unlocked_lines=list(self._state.unlocked_lines),
                 chat_history=[dict(item) for item in self._state.chat_history],
             )
@@ -318,6 +327,45 @@ class ConfigStore:
                 self._persist_state(self._state)
             return self.get_state(), is_record
 
+    def record_badminton_rally(self, rally: int) -> Tuple[BondState, bool]:
+        """Record desktop Badminton rally streak, awarding affection XP & care synergy."""
+        with self._lock:
+            old_lvl = self._state.level
+            rallies = max(0, int(rally))
+            is_record = rallies > int(self._state.badminton_best_rally)
+            if is_record:
+                self._state.badminton_best_rally = rallies
+            if rallies > 0:
+                xp = min(24, max(2, rallies * 2))
+                self._state.affection_xp = max(0, int(self._state.affection_xp) + xp)
+                self._state.mood_score = min(100, int(self._state.mood_score) + 4)
+                if rallies >= 3:
+                    self._state.satiety = max(15, int(self._state.satiety) - 1)
+                self._state.last_care_ts = time.time()
+                self._recompute_bond()
+                self._persist_state(self._state)
+            st = self.get_state()
+            return st, (is_record or st.level > old_lvl)
+
+    def record_badminton_match(self, player_won: bool, best_rally: int = 0) -> Tuple[BondState, bool]:
+        """Record a completed first-to-7 Badminton set and award match bonus XP."""
+        with self._lock:
+            old_lvl = self._state.level
+            if player_won:
+                self._state.badminton_wins = int(self._state.badminton_wins) + 1
+            else:
+                self._state.badminton_losses = int(self._state.badminton_losses) + 1
+            rallies = max(0, int(best_rally))
+            if rallies > int(self._state.badminton_best_rally):
+                self._state.badminton_best_rally = rallies
+            self._state.affection_xp = max(0, int(self._state.affection_xp) + (25 if player_won else 15))
+            self._state.mood_score = min(100, int(self._state.mood_score) + 8)
+            self._state.last_care_ts = time.time()
+            self._recompute_bond()
+            self._persist_state(self._state)
+            st = self.get_state()
+            return st, (st.level > old_lvl)
+
     def record_fortune(self) -> BondState:
         """Increment drawn tarot fortunes counter & award small mood/affection lift."""
         with self._lock:
@@ -328,3 +376,56 @@ class ConfigStore:
             self._recompute_bond()
             self._persist_state(self._state)
             return self.get_state()
+
+    def mark_festival_celebrated(
+        self,
+        festival_key: str,
+        xp_bonus: int = 25,
+        mood_bonus: int = 15,
+    ) -> Tuple[BondState, bool]:
+        """Celebrate a special festival/birthday once per calendar key without farming duplicates."""
+        clean_key = str(festival_key or "").strip()
+        if not clean_key:
+            return self.get_state(), False
+        with self._lock:
+            if self._state.last_festival_key == clean_key:
+                return self.get_state(), False
+            self._state.last_festival_key = clean_key
+            self._state.affection_xp = max(0, int(self._state.affection_xp) + int(xp_bonus))
+            self._state.mood_score = max(15, min(100, int(self._state.mood_score) + int(mood_bonus)))
+            self._state.last_care_ts = time.time()
+            self._recompute_bond()
+            self._persist_state(self._state)
+            return self.get_state(), True
+
+    def record_minigame(
+        self,
+        kind: str,
+        outcome: str,
+        xp_delta: int = 0,
+        mood_delta: int = 0,
+        satiety_delta: int = 0,
+    ) -> Tuple[BondState, bool]:
+        """Record mini-game stats and adjust affection XP, mood score, and satiety."""
+        with self._lock:
+            old_lvl = self._state.level
+            if kind == "rps":
+                if outcome == "win":
+                    self._state.rps_wins = int(self._state.rps_wins) + 1
+                elif outcome == "lose":
+                    self._state.rps_losses = int(self._state.rps_losses) + 1
+                else:
+                    self._state.rps_draws = int(self._state.rps_draws) + 1
+            elif kind == "quiz":
+                self._state.quiz_total = int(self._state.quiz_total) + 1
+                if outcome == "win":
+                    self._state.quiz_correct = int(self._state.quiz_correct) + 1
+
+            self._state.affection_xp = max(0, int(self._state.affection_xp) + int(xp_delta))
+            self._state.mood_score = max(15, min(100, int(self._state.mood_score) + int(mood_delta)))
+            self._state.satiety = max(15, min(100, int(self._state.satiety) + int(satiety_delta)))
+            self._state.last_care_ts = time.time()
+            self._recompute_bond()
+            self._persist_state(self._state)
+            st = self.get_state()
+            return st, (st.level > old_lvl)

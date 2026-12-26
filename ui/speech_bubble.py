@@ -49,6 +49,7 @@ class SpeechBubble(QWidget):
         self._tail_on_top = False
         self._hover_paused = False
         self._hover_btn = ""
+        self._last_eq_active = True
 
         self._replay_rect = QRectF()
         self._close_rect = QRectF()
@@ -65,6 +66,7 @@ class SpeechBubble(QWidget):
     def show_speech(self, text: str, mood: PetMood, duration_sec: float) -> None:
         self._hover_paused = False
         self._hover_btn = ""
+        self._last_eq_active = True
         self._full_text = text.strip()
         self._display_text = self._full_text
         self._mood = mood
@@ -146,6 +148,8 @@ class SpeechBubble(QWidget):
 
     def _on_tick(self) -> None:
         now = time.time()
+        prev_shown = self._shown_chars
+        prev_opacity = self._opacity
         total_len = len(self._display_text)
         if self._shown_chars < total_len:
             if (now - self._last_char_ts) * 1000.0 >= self._char_interval_ms:
@@ -163,7 +167,14 @@ class SpeechBubble(QWidget):
                 self._tick.stop()
                 self.hide()
                 return
-        self.update()
+
+        chars_changed = self._shown_chars != prev_shown
+        opacity_changed = abs(self._opacity - prev_opacity) > 1e-4
+        bands = self._get_bands()
+        eq_active = any(b > 0.06 for b in bands)
+        if chars_changed or opacity_changed or eq_active or self._last_eq_active:
+            self.update()
+        self._last_eq_active = eq_active
 
     def enterEvent(self, event) -> None:  # type: ignore[override]
         self._hover_paused = True

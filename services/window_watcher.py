@@ -7,7 +7,7 @@ import datetime
 import os
 import time
 from ctypes import wintypes
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import psutil
 import win32gui
@@ -20,6 +20,32 @@ WS_EX_TOOLWINDOW = 0x00000080
 DWMWA_CLOAKED = 14
 _SHELL_CLASSES = ("progman", "workerw", "shell_traywnd", "shell_secondarytraywnd")
 _SKIP_TITLES = ("program manager", "windows input experience")
+_PID_NAME_CACHE: Dict[int, Tuple[float, str]] = {}
+_PID_CACHE_TTL = 30.0
+
+
+def _resolve_proc_name(pid: int) -> str:
+    """Resolve process executable name with a short-lived bounded cache to avoid per-poll psutil overhead."""
+    if not pid:
+        return ""
+    now = time.monotonic()
+    cached = _PID_NAME_CACHE.get(pid)
+    if cached is not None and (now - cached[0]) < _PID_CACHE_TTL:
+        return cached[1]
+    name = ""
+    try:
+        name = psutil.Process(pid).name()
+    except Exception:
+        name = ""
+    if len(_PID_NAME_CACHE) >= 96:
+        cutoff = now - _PID_CACHE_TTL
+        stale = [k for k, (ts, _) in _PID_NAME_CACHE.items() if ts < cutoff]
+        for k in stale:
+            _PID_NAME_CACHE.pop(k, None)
+        if len(_PID_NAME_CACHE) >= 96:
+            _PID_NAME_CACHE.clear()
+    _PID_NAME_CACHE[pid] = (now, name)
+    return name
 
 
 class _LASTINPUTINFO(ctypes.Structure):
@@ -61,6 +87,15 @@ def is_foreground_fullscreen() -> bool:
         return l <= mr.left + 2 and t <= mr.top + 2 and r >= mr.right - 2 and b >= mr.bottom - 2
     except Exception:
         return False
+
+
+def get_last_input_tick() -> int:
+    """Return raw Win32 LASTINPUTINFO.dwTime tick count for zero-syscall typing/idle gating."""
+    info = _LASTINPUTINFO()
+    info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+    if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+        return int(info.dwTime)
+    return 0
 
 
 def get_idle_seconds() -> float:
@@ -112,6 +147,7 @@ def _is_dwm_cloaked(hwnd: int) -> bool:
 
 def list_real_user_windows(
     exclude_pid: Optional[int] = None,
+    max_count: int = 0,
 ) -> List[Tuple[int, str, str, Tuple[int, int, int, int]]]:
     """Enumerate visible non-iconic user windows in Z-order, skipping tool/cloaked/shell windows."""
     results: List[Tuple[int, str, str, Tuple[int, int, int, int]]] = []
@@ -137,13 +173,10 @@ def list_real_user_windows(
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
             if exclude_pid is not None and pid == exclude_pid:
                 return True
-            proc_name = ""
-            if pid:
-                try:
-                    proc_name = psutil.Process(pid).name()
-                except Exception:
-                    proc_name = ""
+            proc_name = _resolve_proc_name(pid)
             results.append((hwnd, proc_name, title, (l, t, r, b)))
+            if max_count > 0 and len(results) >= max_count:
+                return False
         except Exception:
             pass
         return True
@@ -153,6 +186,14 @@ def list_real_user_windows(
     except Exception:
         pass
     return results
+
+
+def find_first_real_user_window(
+    exclude_pid: Optional[int] = None,
+) -> Optional[Tuple[int, str, str, Tuple[int, int, int, int]]]:
+    """Return top-most visible non-cloaked user window without walking the whole desktop tree."""
+    wins = list_real_user_windows(exclude_pid=exclude_pid, max_count=1)
+    return wins[0] if wins else None
 
 
 def capture_desktop_snapshot() -> DesktopSnapshot:
@@ -169,16 +210,15 @@ def capture_desktop_snapshot() -> DesktopSnapshot:
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
             if pid != my_pid and fg_cls not in _SHELL_CLASSES and fg_title and fg_title.lower() not in _SKIP_TITLES:
                 title = fg_title
-                if pid:
-                    proc_name = psutil.Process(pid).name()
+                proc_name = _resolve_proc_name(pid)
                 use_fallback = False
     except Exception:
         pass
 
     if use_fallback:
-        wins = list_real_user_windows(exclude_pid=my_pid)
-        if wins:
-            _hwnd, proc_name, title, _rect = wins[0]
+        top_win = find_first_real_user_window(exclude_pid=my_pid)
+        if top_win is not None:
+            _hwnd, proc_name, title, _rect = top_win
 
     cpu = float(psutil.cpu_percent(interval=None))
     ram = float(psutil.virtual_memory().percent)

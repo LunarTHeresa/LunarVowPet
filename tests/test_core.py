@@ -959,7 +959,7 @@ class CoreTests(unittest.TestCase):
         finally:
             audio.close()
 
-        # 6. CompanionDrawer stays fixed at width 446 even with populated 52-line voice gallery
+        # 6. CompanionDrawer stays fixed at width 482 even with populated 52-line voice gallery
         drawer = CompanionDrawer(
             on_send_chat=lambda _t: None,
             on_peek=lambda: None,
@@ -977,7 +977,7 @@ class CoreTests(unittest.TestCase):
         drawer.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
         drawer.show()
         _QT_APP.processEvents()
-        self.assertEqual((drawer.width(), drawer.height()), (446, 592))
+        self.assertEqual((drawer.width(), drawer.height()), (482, 602))
         drawer.close()
 
     def test_frozen_paths_and_autostart_command(self) -> None:
@@ -1867,6 +1867,729 @@ class CoreTests(unittest.TestCase):
             pet.close()
         finally:
             audio.close()
+
+    def test_update_service_semver_and_mock_github_api(self) -> None:
+        from types import SimpleNamespace
+        from services.update_service import check_github_update, is_newer_version, parse_semver
+
+        self.assertEqual(parse_semver("v1.0.1"), (1, 0, 1))
+        self.assertEqual(parse_semver("1.2.3-rc1"), (1, 2, 3))
+        self.assertTrue(is_newer_version("v1.0.2", "v1.0.1"))
+        self.assertTrue(is_newer_version("v1.1.0", "v1.0.9"))
+        self.assertFalse(is_newer_version("v1.0.1", "v1.0.1"))
+        self.assertFalse(is_newer_version("v1.0.0", "v1.0.1"))
+
+        fake_new = SimpleNamespace(
+            status_code=200,
+            json=lambda: {
+                "tag_name": "v1.0.2",
+                "name": "v1.0.2 Release",
+                "body": "Line 1\nLine 2",
+                "html_url": "https://github.com/LunarTHeresa/LunarVowPet/releases/tag/v1.0.2",
+                "assets": [
+                    {
+                        "name": "LunarVowPet-Windows-x64-v1.0.2.exe",
+                        "browser_download_url": "https://example.invalid/LunarVowPet-Windows-x64-v1.0.2.exe",
+                    }
+                ],
+            },
+        )
+        with patch("services.update_service._request_json", return_value=fake_new):
+            info = check_github_update("v1.0.1")
+        self.assertTrue(info.ok)
+        self.assertTrue(info.has_update)
+        self.assertEqual(info.latest_version, "v1.0.2")
+        self.assertTrue(info.download_url.endswith(".exe"))
+
+        fake_same = SimpleNamespace(
+            status_code=200,
+            json=lambda: {"tag_name": "v1.0.1", "name": "v1.0.1", "body": "", "assets": []},
+        )
+        with patch("services.update_service._request_json", return_value=fake_same):
+            info_same = check_github_update("v1.0.1")
+        self.assertTrue(info_same.ok)
+        self.assertFalse(info_same.has_update)
+
+        with patch("services.update_service._request_json", side_effect=RuntimeError("offline")):
+            info_err = check_github_update("v1.0.1")
+        self.assertFalse(info_err.ok)
+        self.assertFalse(info_err.has_update)
+        self.assertIn("失败", info_err.error)
+
+    def test_ambient_service_weather_dayphase_and_festivals(self) -> None:
+        import datetime
+        from services.ambient_service import (
+            check_special_day,
+            compute_day_phase,
+            fetch_weather,
+            map_wmo_weather,
+            map_wttr_weather,
+            normalize_birthday,
+        )
+
+        self.assertEqual(normalize_birthday("5-20"), "05-20")
+        self.assertEqual(normalize_birthday("2001/02/29"), "02-29")
+        self.assertEqual(normalize_birthday("13-40"), "")
+        self.assertEqual(compute_day_phase(2), "midnight")
+        self.assertEqual(compute_day_phase(8), "morning")
+        self.assertEqual(compute_day_phase(15), "day")
+        self.assertEqual(compute_day_phase(20), "evening")
+        self.assertEqual(compute_day_phase(23), "late_night")
+        self.assertEqual(map_wmo_weather(63)[0], "rain")
+        self.assertEqual(map_wmo_weather(73)[0], "snow")
+        self.assertEqual(map_wmo_weather(0)[0], "clear")
+        self.assertEqual(map_wttr_weather(308)[0], "rain")
+        self.assertEqual(map_wttr_weather(338)[0], "snow")
+        self.assertEqual(map_wttr_weather(113)[0], "clear")
+
+        # Birthday takes priority over Dec 25 Christmas
+        ev_bday = check_special_day(datetime.date(2026, 12, 25), user_birthday="12-25")
+        self.assertIsNotNone(ev_bday)
+        assert ev_bday is not None
+        self.assertIn("birthday", ev_bday.key)
+        self.assertEqual(ev_bday.mood, PetMood.CHEER)
+
+        ev_luna = check_special_day(datetime.date(2026, 3, 28), user_birthday="")
+        self.assertIsNotNone(ev_luna)
+        assert ev_luna is not None
+        self.assertIn("03-28", ev_luna.key)
+
+        self.assertIsNone(check_special_day(datetime.date(2026, 8, 12), user_birthday="05-20"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(pathlib.Path(tmp))
+            xp0 = store.get_state().affection_xp
+            st1, first = store.mark_festival_celebrated("2026-03-28", xp_bonus=25)
+            self.assertTrue(first)
+            self.assertEqual(st1.affection_xp, xp0 + 25)
+            st2, second = store.mark_festival_celebrated("2026-03-28", xp_bonus=25)
+            self.assertFalse(second)
+            self.assertEqual(st2.affection_xp, xp0 + 25)
+
+        with patch("services.ambient_service._request_json", side_effect=OSError("net down")):
+            w_err = fetch_weather("")
+        self.assertFalse(w_err.ok)
+        self.assertTrue(bool(w_err.error))
+
+    def test_minigame_service_rps_quiz_and_store(self) -> None:
+        import random
+        from services.minigame_service import QUIZ_BANK, evaluate_quiz_answer, pick_quiz_question, play_rps
+
+        self.assertGreaterEqual(len(QUIZ_BANK), 20)
+        for q in QUIZ_BANK:
+            self.assertEqual(len(q.options), 3)
+            self.assertIn(q.answer_index, (0, 1, 2))
+
+        rng = random.Random(42)
+        seen_outcomes = set()
+        for ch in ("rock", "scissors", "paper") * 6:
+            res = play_rps(ch, satiety=18, rng=rng)
+            seen_outcomes.add(res.outcome)
+            self.assertIn("肚子", res.reply)
+        self.assertTrue({"win", "lose", "draw"}.issubset(seen_outcomes))
+
+        q0 = pick_quiz_question(exclude_ids=[q.qid for q in QUIZ_BANK[:-1]])
+        self.assertEqual(q0.qid, QUIZ_BANK[-1].qid)
+        r_ok = evaluate_quiz_answer(q0, q0.answer_index, satiety=80)
+        self.assertTrue(r_ok.correct)
+        self.assertEqual(r_ok.mood, PetMood.CHEER)
+        r_no = evaluate_quiz_answer(q0, (q0.answer_index + 1) % 3, satiety=80)
+        self.assertFalse(r_no.correct)
+        self.assertEqual(r_no.mood, PetMood.POUT)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(pathlib.Path(tmp))
+            st_r, _ = store.record_minigame("rps", "win", xp_delta=6, mood_delta=4, satiety_delta=-2)
+            self.assertEqual(st_r.rps_wins, 1)
+            st_q, _ = store.record_minigame("quiz", "win", xp_delta=8, mood_delta=6, satiety_delta=-1)
+            self.assertEqual(st_q.quiz_correct, 1)
+            self.assertEqual(st_q.quiz_total, 1)
+
+    def test_weather_vfx_and_rain_umbrella_render(self) -> None:
+        from PyQt6.QtCore import QRectF
+        from PyQt6.QtGui import QImage, QPainter
+
+        vfx = VfxEngine(410, 470)
+        for mode, pkind in (("rain", "rain"), ("snow", "snow")):
+            vfx.set_weather_effect(mode)
+            for _ in range(30):
+                vfx.step(0.033, 205.0, 235.0)
+            self.assertGreater(sum(1 for p in vfx._particles if p.kind == pkind), 0)
+        vfx.spawn_festival_burst(205.0, 235.0, "🎉")
+        self.assertTrue(all(np.isfinite(p.x) and np.isfinite(p.y) for p in vfx._particles))
+
+        # Switching to "off" cleanly clears rain/snow particles immediately
+        vfx.set_weather_effect("rain")
+        vfx.step(0.033, 205.0, 235.0)
+        vfx.set_weather_effect("off")
+        self.assertEqual(sum(1 for p in vfx._particles if p.kind in ("rain", "snow")), 0)
+
+        for fname in ("gothic_umbrella.png", "gothic_umbrella_front.png", "gothic_umbrella_back.png"):
+            umb_path = ROOT / "assets" / "accessories" / fname
+            self.assertTrue(umb_path.exists(), f"Missing parasol asset: {umb_path}")
+            umb_im = Image.open(umb_path)
+            self.assertEqual(umb_im.mode, "RGBA")
+            umb_arr = np.asarray(umb_im)
+            self.assertEqual(int(umb_arr[0, 0, 3]), 0)
+            self.assertGreater(int((umb_arr[:, :, 3] > 200).sum()), 25000)
+
+        rig = ChibiRigRenderer()
+        self.assertTrue(rig.ready)
+        anim = PetAnimator()
+        anim.set_weather_effect("rain")
+        for patrol in (False, True):
+            for _ in range(18):
+                pose = anim.step(0.033, patrol_active=patrol)
+            canvas = QImage(410, 470, QImage.Format.Format_ARGB32)
+            canvas.fill(0)
+            painter = QPainter(canvas)
+            rig.paint_rig(painter, pose, QRectF(65.0, 86.0, 280.0, 350.0), weather_effect="rain")
+            painter.end()
+            ptr = canvas.bits()
+            ptr.setsize(canvas.sizeInBytes())
+            arr = np.frombuffer(ptr, dtype=np.uint8).reshape(470, 410, 4)
+            # Parasol + Luna render cleanly with zero top-edge row 0 clipping and rich canopy pixels
+            self.assertEqual(int(arr[0, :, 3].sum()), 0)
+            self.assertGreater(int((arr[80:210, 90:320, 3] > 200).sum()), 4000)
+
+    def test_minigame_dialog_and_laser_window_init(self) -> None:
+        from PyQt6.QtCore import Qt
+        from services.minigame_service import QUIZ_BANK, evaluate_quiz_answer, play_rps
+        from ui.ball_window import DesktopLaserWindow
+        from ui.minigame_dialog import MiniGameDialog
+
+        dlg = MiniGameDialog(on_rps_choice=lambda _c: None, on_quiz_answer=lambda _q, _i: None)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        st = ConfigStore().get_state()
+        rps_res = play_rps("rock")
+        dlg.show_rps_result(rps_res, st, 1)
+        q = QUIZ_BANK[0]
+        dlg.show_quiz_result(q, q.answer_index, evaluate_quiz_answer(q, q.answer_index), st, 1)
+        dlg.close()
+
+        laser = DesktopLaserWindow()
+        laser.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        laser.start()
+        laser._tick()
+        self.assertTrue(np.isfinite(laser.cursor_speed()))
+        laser.stop()
+        laser.close()
+
+    def test_badminton_physics_ai_racket_render_and_store(self) -> None:
+        import math
+        from PyQt6.QtCore import QRect, QRectF, Qt
+        from PyQt6.QtGui import QImage, QPainter
+        from engine.homu_rig import HomuAnimState, paint_animated_homu
+        from ui.badminton_game import (
+            DEUCE_CAP_POINTS,
+            DesktopBadmintonSession,
+            HOMU_MAX_SPEED,
+            MATCH_TARGET_POINTS,
+        )
+        from ui.drawer import CompanionDrawer
+
+        # 1. Animator racket equip & smash swing choreography
+        anim = PetAnimator()
+        anim.set_holding_homu(True)
+        anim.set_badminton_mode(True)
+        anim.trigger_badminton_swing(smash=True, duration_sec=0.36)
+        pose = anim.step(0.08, patrol_active=False)
+        self.assertTrue(pose.holding_racket)
+        self.assertFalse(pose.allow_homu)
+        self.assertGreater(pose.racket_smash_glow, 0.1)
+
+        rig = ChibiRigRenderer()
+        self.assertTrue(rig.ready)
+        for patrol in (False, True):
+            for _ in range(10):
+                p_step = anim.step(0.025, patrol_active=patrol)
+            canvas = QImage(410, 470, QImage.Format.Format_ARGB32)
+            canvas.fill(0)
+            painter = QPainter(canvas)
+            rig.paint_rig(painter, p_step, QRectF(65.0, 86.0, 280.0, 350.0))
+            painter.end()
+
+        # 2. All 6 official HOMU multi-pose RGBA cutouts & sprite-driven renderer
+        for fname in ("homu_idle.png", "homu_run_1.png", "homu_run_2.png", "homu_jump.png", "homu_charge.png", "homu_miss.png"):
+            hp = ROOT / "assets" / "homu" / fname
+            self.assertTrue(hp.exists(), f"Missing official HOMU sprite: {hp}")
+            im_h = Image.open(hp)
+            self.assertEqual(im_h.mode, "RGBA")
+            arr_h = np.asarray(im_h)
+            self.assertEqual(int(arr_h[0, 0, 3]), 0)
+            self.assertGreater(int((arr_h[:, :, 3] > 200).sum()), 5000)
+
+        pose_specs = [
+            HomuAnimState(facing=1, profile_amt=0.22),
+            HomuAnimState(facing=1, vx=340.0, run_phase=1.2, profile_amt=0.92, dash_timer=0.12),
+            HomuAnimState(facing=1, charge=1.0, aim_mode="smash", profile_amt=0.30),
+            HomuAnimState(facing=1, on_ground=False, altitude=84.0, vy=-220.0, swing_flash=0.85, swing_power=0.95, aim_mode="smash"),
+            HomuAnimState(facing=-1, vx=-310.0, run_phase=2.4, profile_amt=0.90, emote="miss"),
+        ]
+        for pst in pose_specs:
+            h_img = QImage(276, 252, QImage.Format.Format_ARGB32)
+            h_img.fill(0)
+            hp_painter = QPainter(h_img)
+            paint_animated_homu(hp_painter, 104.0, 192.0, pst)
+            hp_painter.end()
+            h_ptr = h_img.bits()
+            h_ptr.setsize(h_img.sizeInBytes())
+            h_arr = np.frombuffer(h_ptr, dtype=np.uint8).reshape(252, 276, 4)
+            self.assertGreater(int((h_arr[:, :, 3] > 120).sum()), 4000)
+            self.assertEqual(int(h_arr[0, :, 3].sum()), 0)
+
+        # 3. Procedural badminton SFX run cleanly
+        audio = AudioEngine()
+        try:
+            audio.play_racket_hit(smash=False)
+            audio.play_racket_hit(smash=True)
+            audio.play_racket_hit(smash=True, ultimate=True)
+            audio.play_net_thud()
+            audio.play_charge_ready()
+        finally:
+            audio.close()
+
+        # 4. Keyboard footwork, charge physics, directional shots, manual timing & rules
+        net_faults: List[bool] = []
+        charge_max_hits: List[int] = []
+        match_results: List[Tuple[bool, int, int, int]] = []
+        session = DesktopBadmintonSession(
+            on_net_touch=lambda is_fault: net_faults.append(is_fault),
+            on_match_finished=lambda p_won, ps, ls, best: match_results.append((p_won, ps, ls, best)),
+            on_charge_max=lambda: charge_max_hits.append(1),
+        )
+        try:
+            court = QRect(0, 0, 1920, 1040)
+            session.start(court, pet_cx=1400.0, pet_cy=820.0, best_rally=2, show_windows=False)
+            self.assertTrue(session.is_active)
+
+            # Court & HOMU windows render cleanly
+            session.court.show_banner("🔥 赛点！", accent="gold", duration=1.0)
+            court_img = QImage(session.court.size(), QImage.Format.Format_ARGB32)
+            court_img.fill(0)
+            session.court.render(court_img)
+            c_ptr = court_img.bits()
+            c_ptr.setsize(court_img.sizeInBytes())
+            c_arr = np.frombuffer(c_ptr, dtype=np.uint8).reshape(court_img.height(), court_img.width(), 4)
+            self.assertGreater(int((c_arr[:, :, 3] > 60).sum()), 8000)
+
+            # Finite keyboard speed, jump, dash & net boundary clamping (cursor cannot teleport HOMU)
+            start_hx = session.homu.gx
+            for _ in range(12):
+                session.homu.step_physics(0.02, 1, False, 700.0, 500.0, False, 0.0, "drive")
+            self.assertGreater(session.homu.gx, start_hx)
+            self.assertLessEqual(abs(session.homu.vx), HOMU_MAX_SPEED + 1e-3)
+            session.homu.step_physics(0.02, 0, True, 700.0, 500.0, False, 0.0, "drive")
+            self.assertFalse(session.homu.on_ground)
+            self.assertLess(session.homu.foot_y, session.homu.floor_y)
+            self.assertTrue(session.homu.trigger_dash(1))
+            self.assertFalse(session.homu.trigger_dash(1))
+            raw_clamp = session.homu._clamp_target_x(float(session.net_x + 320.0))
+            self.assertLessEqual(raw_clamp, session.net_x - 36.0)
+            self.assertTrue(session.homu.clamped_at_net)
+
+            # Difficulty cycle & focus-lock toggle
+            self.assertEqual(session.difficulty, "normal")
+            self.assertEqual(session.cycle_difficulty(), "blood_moon")
+            self.assertEqual(session.cycle_difficulty(), "casual")
+            self.assertEqual(session.cycle_difficulty(), "normal")
+            self.assertFalse(session.toggle_mouse_lock())
+            self.assertTrue(session.toggle_mouse_lock())
+
+            # Standing idle without swing does NOT auto-hit shuttlecock
+            _, court_right, floor_y = session.court_bounds()
+            sx, sy = session.homu.strike_point()
+            session._state = "rally"
+            session._last_hitter = "luna"
+            session._player_hit_cd = 0.0
+            session._charging = False
+            session._swing_window_until = 0.0
+            session._drop_window_until = 0.0
+            session.shuttle.gx = sx
+            session.shuttle.gy = sy
+            session.shuttle.vx = 0.0
+            session.shuttle.vy = 180.0
+            session.step_physics(0.02)
+            self.assertEqual(session.last_hitter, "luna")
+
+            # Hold-to-charge ramp hits 1.0 & triggers hitstop + high-velocity MAX smash on release
+            session._state = "rally"
+            session._last_hitter = "luna"
+            session.shuttle.gx = session.net_x + 320.0
+            session.shuttle.gy = 280.0
+            session.shuttle.vx = 0.0
+            session.shuttle.vy = -120.0
+            session.start_charge()
+            fake_perf = [1000.0]
+            with patch("ui.badminton_game.time.perf_counter", side_effect=lambda: fake_perf[0]):
+                session._last_step_ts = 1000.0
+                for _ in range(25):
+                    fake_perf[0] += 0.032
+                    session._tick()
+            self.assertGreaterEqual(session.charge_level, 0.99)
+            self.assertEqual(len(charge_max_hits), 1)
+
+            # Compare uncharged clear speed vs MAX charge smash speed, horizontal punch & hit-stop
+            session._last_hitter = "luna"
+            session._player_hit_cd = 0.0
+            session.shuttle.gx = sx + 8.0
+            session.shuttle.gy = session.net_top_y - 140.0
+            session._handle_player_racket_hit(time.time(), charge=0.0, perfect_release=False, aim_mode="clear")
+            vx_tap = session.shuttle.vx
+            v_tap = math.hypot(session.shuttle.vx, session.shuttle.vy)
+
+            session._last_hitter = "luna"
+            session._player_hit_cd = 0.0
+            session.shuttle.gx = sx + 8.0
+            session.shuttle.gy = session.net_top_y - 140.0
+            session._handle_player_racket_hit(time.time(), charge=1.0, perfect_release=True, aim_mode="smash")
+            v_charged = math.hypot(session.shuttle.vx, session.shuttle.vy)
+            self.assertGreater(session.shuttle.vx, vx_tap * 1.40)
+            self.assertGreater(v_charged, v_tap * 1.12)
+            self.assertEqual(session.shuttle.fx_style, "ultimate")
+            self.assertGreater(session._hitstop_left, 0.0)
+
+            # Half-court strike zone guard, ballistic net clearance & OUT baseline (no wall bounce)
+            self.assertFalse(session._in_homu_strike_zone(session.net_x + 25.0, sy, reach_pad=18.0))
+            session._state = "rally"
+            session._last_hitter = "luna"
+            session._player_hit_cd = 0.0
+            session.shuttle.gx = session.net_x - 240.0
+            session.shuttle.gy = session.net_top_y - 120.0
+            session._handle_player_racket_hit(time.time(), charge=1.0, aim_mode="smash")
+            fault_before = len(net_faults)
+            for _ in range(30):
+                session.step_physics(0.02)
+                if session.shuttle.gx >= session.net_x + 40.0:
+                    break
+            self.assertEqual(len(net_faults), fault_before)
+            self.assertGreaterEqual(session.shuttle.gx, session.net_x)
+
+            # Fast long ball sailing past right screen boundary triggers OUT without fake wall bounce
+            session._state = "rally"
+            session._last_hitter = "player"
+            session._player_hit_cd = time.time() + 1.0
+            session.shuttle.gx = court_right + 10.0
+            session.shuttle.gy = 500.0
+            session.shuttle.vx = 1400.0
+            session.shuttle.vy = -100.0
+            self.assertTrue(session.is_shuttle_going_out(floor_y))
+            luna_before_out = session.luna_score
+            for _ in range(12):
+                if session.state != "rally":
+                    break
+                session.step_physics(0.02)
+            self.assertEqual(session.luna_score, luna_before_out + 1)
+            session._luna_score = luna_before_out
+
+            # Drop shot produces short gentle net arc
+            session._state = "rally"
+            session._last_hitter = "luna"
+            session._player_hit_cd = 0.0
+            session.shuttle.gx = session.net_x - 160.0
+            session.shuttle.gy = session.net_top_y - 60.0
+            session._handle_player_racket_hit(time.time(), charge=0.0, aim_mode="drop")
+            self.assertFalse(session.shuttle.is_smash)
+            self.assertLess(session.shuttle.vx, 580.0)
+
+            # Center net collision by Player -> net fault awards point to Luna
+            session._state = "rally"
+            session._last_hitter = "player"
+            session._player_hit_cd = time.time() + 1.0
+            session.shuttle.gx = session.net_x - 8.0
+            session.shuttle.gy = session.net_top_y + 42.0
+            session.shuttle.vx = 520.0
+            session.shuttle.vy = 20.0
+            session.step_physics(0.03)
+            self.assertIn(True, net_faults)
+            self.assertEqual(session.luna_score, 1)
+
+            # Floor drop on right court awards point & rotates serve to player
+            session._state = "rally"
+            session._player_hit_cd = time.time() + 1.0
+            session.shuttle.gx = session.net_x + 260.0
+            session.shuttle.gy = floor_y - 2.0
+            session.shuttle.vx = 0.0
+            session.shuttle.vy = 220.0
+            session.step_physics(0.02)
+            self.assertEqual(session.player_score, 1)
+            self.assertEqual(session.server, "player")
+
+            session.begin_player_serve()
+            self.assertEqual(session.state, "player_serve")
+            session.release_swing()
+            self.assertEqual(session.state, "rally")
+            self.assertEqual(session.last_hitter, "player")
+            self.assertGreater(session.shuttle.vx, 200.0)
+
+            # Out-of-bounds right baseline by Player awards point to Luna
+            session._state = "rally"
+            session._last_hitter = "player"
+            session._player_hit_cd = time.time() + 1.0
+            session.shuttle.gx = court_right + 30.0
+            session.shuttle.gy = floor_y - 2.0
+            session.shuttle.vx = 0.0
+            session.shuttle.vy = 220.0
+            session.step_physics(0.02)
+            self.assertEqual(session.luna_score, 2)
+
+            # Deuce 6:6 overtime rules: 7:6 continues, 8:6 wins; 10:9 cap wins
+            session._player_score = MATCH_TARGET_POINTS - 1
+            session._luna_score = MATCH_TARGET_POINTS - 1
+            session._state = "rally"
+            session._player_hit_cd = time.time() + 1.0
+            session.shuttle.gx = session.net_x + 240.0
+            session.shuttle.gy = floor_y - 2.0
+            session.shuttle.vx = 0.0
+            session.shuttle.vy = 220.0
+            session.step_physics(0.02)
+            self.assertEqual(session.player_score, MATCH_TARGET_POINTS)
+            self.assertNotEqual(session.state, "match_over")
+
+            session._state = "rally"
+            session._player_hit_cd = time.time() + 1.0
+            session.shuttle.gx = session.net_x + 240.0
+            session.shuttle.gy = floor_y - 2.0
+            session.shuttle.vx = 0.0
+            session.shuttle.vy = 220.0
+            session.step_physics(0.02)
+            self.assertEqual(session.state, "match_over")
+            self.assertEqual(session.player_score, MATCH_TARGET_POINTS + 1)
+            self.assertEqual(len(match_results), 1)
+            self.assertTrue(match_results[0][0])
+
+            session.rematch()
+            self.assertEqual(session.state, "rally")
+            self.assertEqual(session.player_score, 0)
+            self.assertEqual(session.luna_score, 0)
+            session._player_score = DEUCE_CAP_POINTS - 1
+            session._luna_score = DEUCE_CAP_POINTS - 1
+            session.shuttle.gx = session.net_x + 240.0
+            session.shuttle.gy = floor_y - 2.0
+            session.shuttle.vx = 0.0
+            session.shuttle.vy = 220.0
+            session._player_hit_cd = time.time() + 1.0
+            session.step_physics(0.02)
+            self.assertEqual(session.state, "match_over")
+            self.assertEqual(session.player_score, DEUCE_CAP_POINTS)
+        finally:
+            session.stop()
+            session.input_shield.close()
+            session.court.close()
+            session.hud.close()
+            session.homu.close()
+            session.shuttle.close()
+
+        # 5. CompanionDrawer dedicated Game Center tab separation
+        drawer = CompanionDrawer(
+            on_send_chat=lambda _t: None,
+            on_peek=lambda: None,
+            on_replay_line=lambda _t: None,
+            on_play_gallery=lambda _i: None,
+            on_feed_snack=lambda _k: None,
+            on_set_accessory=lambda _a: None,
+            on_cute_action=lambda _k: None,
+            on_start_focus=lambda _m: None,
+            on_stop_focus=lambda: None,
+            on_save_config=lambda _d: None,
+            on_scale_preview=lambda _s: None,
+        )
+        try:
+            self.assertIn("games", drawer._tab_buttons)
+            drawer.switch_tab("games")
+            self.assertEqual(drawer._stack.currentIndex(), 2)
+            self.assertIn("badminton", drawer._action_buttons)
+            self.assertNotIn("minigame", drawer._action_buttons)
+        finally:
+            drawer.close()
+
+        # 6. Persistent best rally, wins/losses & XP store update
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(pathlib.Path(tmp))
+            xp0 = store.get_state().affection_xp
+            st, is_rec = store.record_badminton_rally(9)
+            self.assertTrue(is_rec)
+            self.assertEqual(st.badminton_best_rally, 9)
+            self.assertGreater(st.affection_xp, xp0)
+
+            st_win, _ = store.record_badminton_match(True, best_rally=12)
+            self.assertEqual(st_win.badminton_wins, 1)
+            self.assertEqual(st_win.badminton_losses, 0)
+            self.assertEqual(st_win.badminton_best_rally, 12)
+            st_loss, _ = store.record_badminton_match(False, best_rally=8)
+            self.assertEqual(st_loss.badminton_wins, 1)
+            self.assertEqual(st_loss.badminton_losses, 1)
+            self.assertEqual(st_loss.badminton_best_rally, 12)
+
+    def test_performance_optimizations_lazy_imports_and_caches(self) -> None:
+        import urllib.error
+        import urllib.request
+        from PyQt6.QtCore import QRectF, Qt
+        from PyQt6.QtGui import QImage, QPainter
+        from core.models import PerfMode
+        import services.ambient_service as ambient_service
+        import services.http_lite as http_lite
+        import services.update_service as update_service
+        import services.window_watcher as ww
+        from ui.pet_window import PetWindow
+
+        # 1. SpriteBank keeps full pixmaps & extras lazy while Alpha8 masks hit-test accurately
+        bank = SpriteBank()
+        self.assertEqual(len(bank._pixmaps), 0)
+        self.assertEqual(len(bank._extra), 0)
+        self.assertTrue(bank.is_opaque_at(PetMood.IDLE, 0.5, 0.5))
+        self.assertFalse(bank.is_opaque_at(PetMood.IDLE, 0.0, 0.0))
+        self.assertTrue(bank.is_opaque_at(PetMood.CHEER, 0.5, 0.5))
+        self.assertIsNotNone(bank.extra_pixmap("blink"))
+        self.assertIsNotNone(bank.extra_pixmap("talk"))
+        self.assertIsNone(bank.extra_pixmap("unknown_extra"))
+
+        # 2. ChibiRigRenderer skips side-rig decoding at startup, loads lazily on walk, & supports mipmap scaling
+        rig = ChibiRigRenderer()
+        self.assertTrue(rig.ready)
+        self.assertTrue(rig.has_side_rig)
+        self.assertEqual(len(rig._side_parts), 0)
+        anim = PetAnimator()
+        for scale_val in (0.5, 1.0, 1.8):
+            rig.set_render_scale(scale_val, dpr=1.0)
+            pose = anim.step(0.02, patrol_active=(scale_val == 1.0))
+            if scale_val == 1.0:
+                for _ in range(30):
+                    pose = anim.step(0.02, patrol_active=True)
+            img = QImage(320, 400, QImage.Format.Format_ARGB32)
+            img.fill(0)
+            pt = QPainter(img)
+            rig.paint_rig(pt, pose, QRectF(20.0, 25.0, 280.0, 350.0))
+            pt.end()
+            raw = img.bits().asstring(img.sizeInBytes())
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape((400, 320, 4))
+            self.assertGreater(int(arr[:, :, 3].sum()), 50000)
+        self.assertGreater(len(rig._side_parts), 0)
+
+        # 3. AudioEngine opens no stream at __init__, caches procedural SFX, and decodes WAV via stdlib wave
+        audio = AudioEngine()
+        try:
+            self.assertIsNone(audio._stream)
+            self.assertTrue(audio._available)
+            wav_p = ROOT / "assets" / "voice" / "lines" / "greet_hello.wav"
+            dur = audio.play_voice_file(wav_p)
+            self.assertGreater(dur, 0.5)
+            audio.play_chime()
+            buf1 = audio._sfx_cache["chime"]
+            audio.play_chime()
+            self.assertIs(audio._sfx_cache["chime"], buf1)
+            audio.play_heartbeat()
+            audio.play_swoosh()
+            audio.play_racket_hit(smash=True, ultimate=True)
+            audio.play_net_thud()
+            audio.play_charge_ready()
+            self.assertIn("racket_1_1", audio._sfx_cache)
+            audio.stop_voice()
+        finally:
+            audio.close()
+
+        # 4. http_lite powers update & weather services without requiring httpx
+        self.assertIs(update_service._request_json, http_lite._request_json)
+        self.assertIs(ambient_service._request_json, http_lite._request_json)
+
+        class _FakeUrllibResp:
+            status = 200
+
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        calls: List[bool] = []
+
+        class _FakeOpener:
+            def __init__(self, bypass: bool) -> None:
+                self.bypass = bypass
+
+            def open(self, _req, timeout=5.0):
+                calls.append(self.bypass)
+                if not self.bypass:
+                    raise urllib.error.URLError("proxy failed")
+                return _FakeUrllibResp(b'{"ok": true}')
+
+        def _fake_build_opener(*handlers):
+            bypass = any(isinstance(h, urllib.request.ProxyHandler) for h in handlers)
+            return _FakeOpener(bypass)
+
+        with patch("services.http_lite.urllib.request.build_opener", side_effect=_fake_build_opener):
+            resp = http_lite._request_json("GET", "https://example.invalid/api", {}, None, 5.0)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json(), {"ok": True})
+        self.assertEqual(calls, [False, True])
+
+        # 5. PetWindow pauses timers when hidden, resumes on show, caches geo, & throttles in fullscreen
+        audio2 = AudioEngine()
+        try:
+            pet = PetWindow(
+                sprites=SpriteBank(),
+                animator=PetAnimator(),
+                vfx=VfxEngine(),
+                audio=audio2,
+                on_headpat=lambda: None,
+                on_poke=lambda _s: None,
+                on_drag_start=lambda: None,
+                on_drag_end=lambda: None,
+                on_right_click=lambda _p: None,
+                on_open_bond=lambda: None,
+                on_anchor_moved=lambda _x, _y: None,
+            )
+            pet.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            pet.show()
+            self.assertTrue(pet._render_timer.isActive())
+            self.assertTrue(pet._cursor_timer.isActive())
+            geo1 = pet._get_cached_geo()
+            self.assertIsNotNone(geo1)
+            pet._drag_active = False
+            pet._physics_active = False
+            pet._hovered = False
+            pet._animator.clear_special_states()
+            pet._vfx._summon_until = 0.0
+            pet.set_perf_mode(PerfMode.ECO)
+            pet.set_fullscreen_throttled(True)
+            self.assertEqual(pet._render_timer.interval(), 500)
+            pet._physics_active = True
+            pet._update_adaptive_interval()
+            self.assertEqual(pet._render_timer.interval(), 16)
+            pet._physics_active = False
+            pet.hide()
+            self.assertFalse(pet._render_timer.isActive())
+            self.assertFalse(pet._cursor_timer.isActive())
+            pet.show()
+            self.assertTrue(pet._render_timer.isActive())
+            self.assertTrue(pet._cursor_timer.isActive())
+            pet.close()
+        finally:
+            audio2.close()
+
+        # 5b. VfxEngine Zzz sleep emote does not trigger 60 FPS burst whereas active emotes do
+        vfx_z = VfxEngine()
+        vfx_z._summon_until = 0.0
+        vfx_z.spawn_emote("Zzz", 100.0, 100.0)
+        self.assertFalse(vfx_z.has_burst)
+        vfx_z.spawn_emote("✨", 100.0, 100.0)
+        self.assertTrue(vfx_z.has_burst)
+
+        # 6. WindowWatcher caches PID names & find_first_real_user_window stops cleanly
+        ww._PID_NAME_CACHE.clear()
+        with patch("services.window_watcher.psutil.Process") as mock_proc:
+            mock_proc.return_value.name.return_value = "python.exe"
+            self.assertEqual(ww._resolve_proc_name(os.getpid()), "python.exe")
+            self.assertEqual(ww._resolve_proc_name(os.getpid()), "python.exe")
+            self.assertEqual(mock_proc.call_count, 1)
+        top = ww.find_first_real_user_window(exclude_pid=os.getpid())
+        self.assertTrue(top is None or len(top) == 4)
 
 
 if __name__ == "__main__":

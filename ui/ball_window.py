@@ -6,7 +6,8 @@ import ctypes
 import math
 import random
 import time
-from typing import Callable, Optional
+from collections import deque
+from typing import Callable, Deque, Optional, Tuple
 
 from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
 from PyQt6.QtGui import QBrush, QColor, QCursor, QMouseEvent, QPainter, QPainterPath, QPen, QRadialGradient
@@ -398,4 +399,132 @@ class DesktopButterflyWindow(QWidget):
         painter.setBrush(QColor(255, 240, 196))
         painter.drawEllipse(QPointF(0.0, 2.0), 2.2, 5.0)
         painter.restore()
+        painter.end()
+
+
+class DesktopLaserWindow(QWidget):
+    """64x64 click-through translucent laser pointer dot smoothly tracking cursor movement."""
+
+    SIZE = 64
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFixedSize(self.SIZE, self.SIZE)
+
+        self._gx = 500.0
+        self._gy = 400.0
+        self._speed = 0.0
+        self._t = 0.0
+        self._last_ts = time.perf_counter()
+        self._trail: Deque[Tuple[float, float]] = deque(maxlen=6)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        disable_win11_dwm_frame(self)
+        try:
+            hwnd = int(self.winId())
+            ex_style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
+            ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex_style | 0x08000020)
+        except Exception:
+            pass
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        if self.width() != self.SIZE or self.height() != self.SIZE:
+            enforce_fixed_widget_size(self, self.SIZE, self.SIZE)
+            QTimer.singleShot(0, lambda: enforce_fixed_widget_size(self, self.SIZE, self.SIZE))
+
+    def start(self) -> None:
+        gp = QCursor.pos()
+        self._gx = float(gp.x())
+        self._gy = float(gp.y())
+        self._speed = 0.0
+        self._t = 0.0
+        self._trail.clear()
+        self._last_ts = time.perf_counter()
+        half = self.SIZE * 0.5
+        self.move(int(round(self._gx - half)), int(round(self._gy - half)))
+        self.show()
+        self.raise_()
+        if not self._timer.isActive():
+            self._timer.start()
+        self.update()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self._trail.clear()
+        self.hide()
+
+    def center_global(self) -> QPointF:
+        return QPointF(self._gx, self._gy)
+
+    def cursor_speed(self) -> float:
+        return self._speed
+
+    def _tick(self) -> None:
+        now = time.perf_counter()
+        dt = max(0.004, min(0.045, now - self._last_ts))
+        self._last_ts = now
+        self._t += dt
+
+        gp = QCursor.pos()
+        prev_x, prev_y = self._gx, self._gy
+        alpha = 1.0 - math.exp(-26.0 * dt)
+        self._gx += (float(gp.x()) - self._gx) * alpha
+        self._gy += (float(gp.y()) - self._gy) * alpha
+        self._speed = math.hypot(self._gx - prev_x, self._gy - prev_y) / dt
+        self._trail.append((self._gx, self._gy))
+
+        half = self.SIZE * 0.5
+        self.move(int(round(self._gx - half)), int(round(self._gy - half)))
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx, cy = self.SIZE * 0.5, self.SIZE * 0.5
+
+        # Soft fading crimson motion trail
+        pts = list(self._trail)
+        for idx, (tx, ty) in enumerate(pts[:-1]):
+            frac = (idx + 1) / max(1, len(pts))
+            lx = cx + max(-22.0, min(22.0, tx - self._gx))
+            ly = cy + max(-22.0, min(22.0, ty - self._gy))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 36, 86, int(110 * frac)))
+            painter.drawEllipse(QPointF(lx, ly), 3.6 * frac, 3.6 * frac)
+
+        # Pulsing outer laser bloom + crisp targeting reticle
+        pulse = 0.85 + 0.15 * math.sin(self._t * 14.0)
+        glow = QRadialGradient(cx, cy, 20.0 * pulse)
+        glow.setColorAt(0.0, QColor(255, 72, 110, 235))
+        glow.setColorAt(0.45, QColor(255, 22, 68, 130))
+        glow.setColorAt(1.0, QColor(255, 22, 68, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(glow)
+        painter.drawEllipse(QPointF(cx, cy), 20.0 * pulse, 20.0 * pulse)
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(255, 196, 210, 180), 1.3))
+        painter.drawEllipse(QPointF(cx, cy), 9.5 * pulse, 9.5 * pulse)
+
+        # Hot laser core dot
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 28, 76, 250))
+        painter.drawEllipse(QPointF(cx, cy), 5.2, 5.2)
+        painter.setBrush(QColor(255, 244, 248, 255))
+        painter.drawEllipse(QPointF(cx, cy), 2.5, 2.5)
         painter.end()

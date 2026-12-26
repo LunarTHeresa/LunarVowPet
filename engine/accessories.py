@@ -399,3 +399,238 @@ def paint_head_accessory(painter: QPainter, accessory: AccessoryId, head_top_y: 
         painter.drawEllipse(QPointF(-2.5, -2.5), 1.9, 1.9)
 
     painter.restore()
+
+
+def paint_rain_umbrella_shaft(
+    painter: QPainter,
+    canopy_cx: float,
+    canopy_cy: float,
+    hand_x: float,
+    hand_y: float,
+    head_w: float,
+    t: float,
+    side_profile: bool = False,
+) -> None:
+    """Render antique-gold gothic umbrella shaft & J-handle cleanly behind Luna's body."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    s = head_w / 280.0
+    sway_dx = math.sin(t * 2.4) * 3.5 * s
+    ink = QColor(51, 27, 36)
+
+    top_pt = QPointF(canopy_cx + sway_dx, canopy_cy + 4.0 * s)
+    bot_pt = QPointF(hand_x, hand_y)
+
+    # Outer dark outline + antique champagne gold shaft
+    painter.setPen(QPen(ink, 5.2 * s, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.drawLine(top_pt, bot_pt)
+    shaft_grad = QLinearGradient(top_pt, bot_pt)
+    shaft_grad.setColorAt(0.0, QColor(246, 214, 146))
+    shaft_grad.setColorAt(0.5, QColor(214, 166, 86))
+    shaft_grad.setColorAt(1.0, QColor(246, 214, 146))
+    painter.setPen(QPen(shaft_grad, 2.4 * s, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.drawLine(top_pt, bot_pt)
+
+    # Graceful curved J-hook grip handle
+    hook_dir = 1.0 if not side_profile else 0.85
+    hook = QPainterPath()
+    hook.moveTo(bot_pt.x(), bot_pt.y())
+    hook.cubicTo(
+        bot_pt.x(),
+        bot_pt.y() + 18.0 * s,
+        bot_pt.x() + hook_dir * 16.0 * s,
+        bot_pt.y() + 18.0 * s,
+        bot_pt.x() + hook_dir * 15.0 * s,
+        bot_pt.y() + 7.0 * s,
+    )
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(ink, 5.4 * s, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.drawPath(hook)
+    painter.setPen(QPen(QColor(224, 58, 96), 2.8 * s, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.drawPath(hook)
+    painter.restore()
+
+
+def paint_rain_umbrella(
+    painter: QPainter,
+    canopy_cx: float,
+    canopy_cy: float,
+    head_w: float,
+    t: float,
+    side_profile: bool = False,
+) -> None:
+    """Render scalloped Victorian Gothic crimson rain umbrella dome above Luna's head."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    s = head_w / 280.0
+    bob = math.sin(t * 2.4) * 1.4 * s
+    tilt = (7.5 if side_profile else -2.5) + math.sin(t * 2.4) * 2.4
+    ink = QColor(51, 27, 36)
+
+    painter.translate(canopy_cx, canopy_cy + bob)
+    painter.scale(s, s)
+    painter.rotate(tilt)
+
+    half_w = 78.0 if side_profile else 86.0
+    rim_y = 14.0
+    apex_y = -32.0
+
+    # Deep burgundy underside shadow dome + ivory lace inner ruffle
+    under = QPainterPath()
+    under.moveTo(-half_w + 4.0, rim_y)
+    under.quadTo(0.0, rim_y - 11.0, half_w - 4.0, rim_y)
+    under.quadTo(0.0, rim_y + 7.0, -half_w + 4.0, rim_y)
+    under.closeSubpath()
+    painter.setPen(QPen(ink, 2.0))
+    painter.setBrush(QColor(74, 12, 34, 228))
+    painter.drawPath(under)
+
+    lace = QPainterPath()
+    scallops = 6
+    step_w = (half_w * 2.0 - 8.0) / scallops
+    lx0 = -half_w + 4.0
+    lace.moveTo(lx0, rim_y)
+    for i in range(scallops):
+        sx0 = lx0 + i * step_w
+        lace.quadTo(sx0 + step_w * 0.5, rim_y + 6.5, sx0 + step_w, rim_y)
+    painter.setPen(QPen(QColor(255, 232, 238, 210), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawPath(lace)
+
+    # Scalloped crimson Gothic outer canopy
+    canopy = QPainterPath()
+    canopy.moveTo(-half_w, rim_y)
+    canopy.cubicTo(-half_w * 0.88, apex_y - 4.0, -half_w * 0.34, apex_y - 6.0, 0.0, apex_y)
+    canopy.cubicTo(half_w * 0.34, apex_y - 6.0, half_w * 0.88, apex_y - 4.0, half_w, rim_y)
+    x_right = half_w
+    seg_w = (half_w * 2.0) / scallops
+    for i in range(scallops):
+        xr = x_right - i * seg_w
+        xl = xr - seg_w
+        canopy.quadTo((xr + xl) * 0.5, rim_y + 4.2, xl, rim_y)
+    canopy.closeSubpath()
+
+    cgrad = QRadialGradient(-16.0, apex_y + 10.0, half_w * 1.25)
+    cgrad.setColorAt(0.0, QColor(255, 118, 150))
+    cgrad.setColorAt(0.45, QColor(216, 28, 72))
+    cgrad.setColorAt(0.88, QColor(142, 14, 46))
+    cgrad.setColorAt(1.0, QColor(92, 8, 32))
+    painter.setPen(QPen(ink, 2.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    painter.setBrush(cgrad)
+    painter.drawPath(canopy)
+
+    # Curved champagne-gold structural ribs
+    painter.setPen(QPen(QColor(246, 212, 138, 210), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    for rx_ratio in (-0.65, -0.32, 0.0, 0.32, 0.65):
+        rx = half_w * rx_ratio
+        rib = QPainterPath()
+        rib.moveTo(0.0, apex_y)
+        rib.quadTo(rx * 0.62, apex_y + 14.0, rx, rim_y + 0.5)
+        painter.drawPath(rib)
+
+    # Translucent specular sheen & top antique-gold crescent finial
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(255, 232, 240, 68))
+    painter.save()
+    painter.rotate(-20.0)
+    painter.drawEllipse(QPointF(-24.0, apex_y + 12.0), 22.0, 7.0)
+    painter.restore()
+
+    painter.setPen(QPen(ink, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.setBrush(QColor(248, 216, 142))
+    painter.drawLine(QPointF(0.0, apex_y), QPointF(0.0, apex_y - 10.5))
+    painter.drawEllipse(QPointF(0.0, apex_y - 10.5), 3.6, 3.6)
+
+    # Tiny glistening silver-blue raindrops beading off rim tips
+    painter.setPen(Qt.PenStyle.NoPen)
+    for idx, drop_x in enumerate((-half_w + 4.0, half_w - 4.0)):
+        drop_phase = ((t * 1.4 + idx * 0.5) % 1.0)
+        dy = rim_y + 4.0 + drop_phase * 14.0
+        alpha = int(205 * (1.0 - drop_phase))
+        painter.setBrush(QColor(200, 230, 255, alpha))
+        painter.drawEllipse(QPointF(drop_x, dy), 1.6, 2.6)
+
+    painter.restore()
+
+
+def paint_luna_racket(
+    painter: QPainter,
+    scale_unit: float = 1.0,
+    smash_glow: float = 0.0,
+    is_player: bool = False,
+) -> None:
+    """Render a crisp chibi gothic badminton racket anchored at grip origin (0, 0), pointing upward along -Y."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.scale(scale_unit, scale_unit)
+    ink = QColor(51, 27, 36)
+
+    if smash_glow > 0.02:
+        g_alpha = int(max(0, min(195, smash_glow * 185)))
+        aura = QRadialGradient(0.0, -78.0, 44.0)
+        aura.setColorAt(0.0, QColor(255, 224, 150, g_alpha))
+        aura.setColorAt(0.55, QColor(242, 48, 96, int(g_alpha * 0.65)))
+        aura.setColorAt(1.0, QColor(242, 48, 96, 0))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(aura)
+        painter.drawEllipse(QPointF(0.0, -78.0), 42.0, 48.0)
+
+    # Head center at (0, -78), shaft from -14 to -44, grip handle from -14 to +12
+    rim_accent = QColor(246, 212, 138) if is_player else QColor(224, 34, 78)
+    rim_outer = QColor(250, 240, 244) if is_player else QColor(56, 20, 38)
+    grip_color = QColor(244, 228, 234) if is_player else QColor(186, 24, 62)
+
+    # Criss-cross delicate shuttle string bed inside oval frame
+    head_rx, head_ry, head_cy = 24.0, 32.0, -78.0
+    head_path = QPainterPath()
+    head_path.addEllipse(QPointF(0.0, head_cy), head_rx, head_ry)
+    painter.save()
+    painter.setClipPath(head_path)
+    painter.fillPath(head_path, QColor(255, 244, 248, 28))
+    painter.setPen(QPen(QColor(255, 236, 242, 175), 1.0))
+    for sx in (-16.0, -10.0, -4.0, 4.0, 10.0, 16.0):
+        painter.drawLine(QPointF(sx, head_cy - head_ry), QPointF(sx, head_cy + head_ry))
+    for sy in (-22.0, -14.0, -6.0, 2.0, 10.0, 18.0, 26.0):
+        painter.drawLine(QPointF(-head_rx, head_cy + sy), QPointF(head_rx, head_cy + sy))
+    painter.restore()
+
+    # Shaft + Gothic T-joint
+    painter.setPen(QPen(ink, 6.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.drawLine(QPointF(0.0, -44.0), QPointF(0.0, -12.0))
+    painter.setPen(QPen(QColor(242, 202, 128), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.drawLine(QPointF(0.0, -44.0), QPointF(0.0, -12.0))
+
+    # Oval racket frame (double-stroked dark plum ink + colored gothic rim + gold highlight)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(ink, 7.6))
+    painter.drawEllipse(QPointF(0.0, head_cy), head_rx, head_ry)
+    painter.setPen(QPen(rim_outer, 4.6))
+    painter.drawEllipse(QPointF(0.0, head_cy), head_rx, head_ry)
+    painter.setPen(QPen(rim_accent, 2.0, Qt.PenStyle.DashLine))
+    painter.drawEllipse(QPointF(0.0, head_cy), head_rx, head_ry)
+
+    # T-joint bat/diamond emblem
+    diamond = QPainterPath()
+    diamond.moveTo(0.0, -52.0)
+    diamond.lineTo(5.5, -45.5)
+    diamond.lineTo(0.0, -39.0)
+    diamond.lineTo(-5.5, -45.5)
+    diamond.closeSubpath()
+    painter.setPen(QPen(ink, 1.8))
+    painter.setBrush(QColor(238, 46, 92) if not is_player else QColor(246, 206, 132))
+    painter.drawPath(diamond)
+
+    # Wrapped grip + antique gold pommel cap
+    grip_rect = QRectF(-4.2, -13.0, 8.4, 24.0)
+    painter.setPen(QPen(ink, 2.2))
+    painter.setBrush(grip_color)
+    painter.drawRoundedRect(grip_rect, 3.5, 3.5)
+    painter.setPen(QPen(QColor(246, 208, 134), 1.3))
+    for gy in (-7.0, -1.0, 5.0):
+        painter.drawLine(QPointF(-3.2, gy), QPointF(3.2, gy + 2.5))
+    painter.setPen(QPen(ink, 1.8))
+    painter.setBrush(QColor(242, 200, 126))
+    painter.drawRoundedRect(QRectF(-5.0, 9.0, 10.0, 5.0), 2.0, 2.0)
+
+    painter.restore()

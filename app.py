@@ -22,25 +22,37 @@ from core.config_store import ConfigStore, resolve_accessories, resolve_default_
 from core.event_bus import EventBus
 from core.models import AccessoryId, AppConfig, ChatReply, PerfMode, PetMood
 from core.paths import EXE_DIR, IS_FROZEN, RESOURCE_ROOT
+from core.version import APP_VERSION
 from engine.animator import PetAnimator
 from engine.audio_engine import AudioEngine
 from engine.sprite_bank import SpriteBank
 from engine.vfx import VfxEngine
+from services.ambient_service import (
+    FestivalEvent,
+    WeatherSnapshot,
+    check_special_day,
+    compute_day_phase,
+    fetch_weather,
+)
 from services.fortune_service import draw_fortune
+from services.minigame_service import QuizQuestion, evaluate_quiz_answer, play_rps
 from services.persona_brain import INCOMPLETE_MOOD_TAG_RE, PersonaBrain, infer_default_model, is_api_configured
 from services.screen_peek import capture_screen_jpeg
+from services.update_service import UpdateInfo, check_github_update
 from services.voice_service import VoiceService
 from services.win_autostart import GlobalHotkeyFilter, is_autostart_enabled, set_autostart_enabled
-from services.window_watcher import WindowWatcher
-from ui.ball_window import DesktopBallWindow, DesktopButterflyWindow
+from services.window_watcher import WindowWatcher, is_foreground_fullscreen
 from ui.pet_window import PetWindow
-from ui.radial_menu import RadialMenu
 from ui.speech_bubble import SpeechBubble
 from ui.tray import PetTray
 
 if False:  # type-checking hint without eager Qt widget import overhead
+    from ui.badminton_game import DesktopBadmintonSession
+    from ui.ball_window import DesktopBallWindow, DesktopButterflyWindow, DesktopLaserWindow
     from ui.drawer import CompanionDrawer
+    from ui.minigame_dialog import MiniGameDialog
     from ui.persona_dialog import PersonaEditorDialog
+    from ui.radial_menu import RadialMenu
 
 SINGLE_INSTANCE_KEY = "LunarVowCrimsonLoveDesktopPet_v1"
 
@@ -96,6 +108,16 @@ class LunarVowController:
         self._last_chime_hour = datetime.datetime.now().hour
         self._pending_scale: Optional[float] = None
         self._models_fetch_seq = 0
+        self._last_weather_fetch_ts = 0.0
+        self._live_weather_snap: Optional[WeatherSnapshot] = None
+        self._effective_weather = "clear"
+        self._weather_fetching = False
+        self._last_midnight_nudge_ts = 0.0
+        self._rps_streak = 0
+        self._quiz_streak = 0
+        self._before_rain_mode = "clear"
+        self._latest_update_info: Optional[UpdateInfo] = None
+        self._update_checking = False
         self._proc = psutil.Process(os.getpid())
         self._proc.cpu_percent(interval=None)
 
@@ -128,17 +150,18 @@ class LunarVowController:
             on_edge_peeked=self._handle_edge_peeked,
             on_ball_juggled=self._handle_ball_juggled,
             on_ball_dropped=self._handle_ball_dropped,
+            on_laser_pounced=self._handle_laser_pounced,
+            on_laser_stopped=self._sync_drawer_modes,
+            on_badminton_stopped=self._sync_drawer_modes,
         )
-        self.ball = DesktopBallWindow(
-            on_bounce=lambda _speed: self.audio.play_chime(),
-            on_dismissed=self._handle_ball_dismissed,
-        )
-        self.butterfly = DesktopButterflyWindow()
-        self.pet.set_ball_window(self.ball)
-        self.pet.set_butterfly_window(self.butterfly)
-        self.radial = RadialMenu(on_action=self._handle_radial_action)
+        self._ball: Optional["DesktopBallWindow"] = None
+        self._butterfly: Optional["DesktopButterflyWindow"] = None
+        self._laser: Optional["DesktopLaserWindow"] = None
+        self._badminton: Optional["DesktopBadmintonSession"] = None
+        self._radial: Optional["RadialMenu"] = None
         self._drawer: Optional["CompanionDrawer"] = None
         self._persona_dialog: Optional["PersonaEditorDialog"] = None
+        self._minigame_dialog: Optional["MiniGameDialog"] = None
         self.tray = PetTray(
             on_toggle_visible=self._toggle_visible,
             on_summon_center=self.pet.summon_to_center,
@@ -155,15 +178,20 @@ class LunarVowController:
             on_draw_fortune=self._handle_draw_fortune,
             on_wave=lambda: self._handle_cute_action("wave"),
             on_twirl=lambda: self._handle_cute_action("twirl"),
+            on_toggle_laser=self._handle_toggle_laser,
+            on_open_minigame=self._open_minigame_dialog,
+            on_check_update=lambda: self._check_update_async(manual=True),
+            on_set_weather_mode=self._handle_set_weather_mode,
+            on_toggle_badminton=self._handle_toggle_badminton,
         )
 
         self._wire_signals()
         self._apply_config(self.cfg)
         self._refresh_bond_ui()
 
-        # Poll active window & Focus Guard every 3s
+        # Poll active window & Focus Guard every 4s (3s during Focus Guard)
         self._watch_timer = QTimer()
-        self._watch_timer.setInterval(3000)
+        self._watch_timer.setInterval(4000)
         self._watch_timer.timeout.connect(self._poll_desktop)
         self._watch_timer.start()
 
@@ -172,11 +200,10 @@ class LunarVowController:
         self._countdown_timer.setInterval(1000)
         self._countdown_timer.timeout.connect(self._on_countdown_tick)
 
-        # Sample lightweight RAM/CPU HUD every 2s
+        # Sample lightweight RAM/CPU HUD every 2s (runs ONLY while drawer is open)
         self._metrics_timer = QTimer()
         self._metrics_timer.setInterval(2000)
         self._metrics_timer.timeout.connect(self._sample_metrics)
-        self._metrics_timer.start()
 
         # Win32 global hotkeys: Ctrl+Alt+L (toggle visible), Ctrl+Alt+G (ghost lock)
         self._hotkeys = GlobalHotkeyFilter(
@@ -191,6 +218,8 @@ class LunarVowController:
         self.bus.chat_reply_ready.connect(self._on_chat_reply_ready)
         self.bus.api_test_finished.connect(self._on_api_test_finished)
         self.bus.api_models_fetched.connect(self._on_api_models_fetched)
+        self.bus.update_check_finished.connect(self._on_update_check_finished)
+        self.bus.weather_fetched.connect(self._on_weather_fetched)
         self.bus.mood_changed.connect(self._on_mood_changed)
 
     def _on_mood_changed(self, mood_val: str) -> None:
@@ -210,9 +239,17 @@ class LunarVowController:
         self.pet._emit_anchor()
 
         QTimer.singleShot(450, self._startup_greeting)
+        QTimer.singleShot(2200, lambda: self._refresh_weather_async(force=False))
+        QTimer.singleShot(8000, lambda: self._check_update_async(manual=False))
 
     def _startup_greeting(self) -> None:
         now = datetime.datetime.now()
+        ev = check_special_day(now.date(), self.cfg.user_birthday)
+        if ev is not None:
+            is_new = self.store.get_state().last_festival_key != ev.key
+            if is_new or ev.voice_line_id is None:
+                self._present_festival_event(ev, award_xp=is_new, play_wave=True)
+                return
         if now.month == 12 and now.day == 24:
             line_id = "greet_christmas"
         elif now.hour >= 23 or now.hour < 5:
@@ -225,6 +262,58 @@ class LunarVowController:
             line_id = "greet_hello"
         self.pet.trigger_wave(3.0)
         self._play_prebaked_line(line_id)
+
+    def _ensure_ball(self) -> "DesktopBallWindow":
+        if self._ball is None:
+            from ui.ball_window import DesktopBallWindow
+
+            self._ball = DesktopBallWindow(
+                on_bounce=lambda _speed: self.audio.play_chime(),
+                on_dismissed=self._handle_ball_dismissed,
+            )
+            self.pet.set_ball_window(self._ball)
+        return self._ball
+
+    def _ensure_butterfly(self) -> "DesktopButterflyWindow":
+        if self._butterfly is None:
+            from ui.ball_window import DesktopButterflyWindow
+
+            self._butterfly = DesktopButterflyWindow()
+            self.pet.set_butterfly_window(self._butterfly)
+        return self._butterfly
+
+    def _ensure_laser(self) -> "DesktopLaserWindow":
+        if self._laser is None:
+            from ui.ball_window import DesktopLaserWindow
+
+            self._laser = DesktopLaserWindow()
+            self.pet.set_laser_window(self._laser)
+        return self._laser
+
+    def _ensure_badminton(self) -> "DesktopBadmintonSession":
+        if self._badminton is None:
+            from ui.badminton_game import DesktopBadmintonSession
+
+            self._badminton = DesktopBadmintonSession(
+                on_player_hit=self._handle_badminton_player_hit,
+                on_luna_hit=self._handle_badminton_luna_hit,
+                on_point_scored=self._handle_badminton_point,
+                on_stopped=self._handle_badminton_stopped,
+                on_net_touch=self._handle_badminton_net_touch,
+                on_match_finished=self._handle_badminton_match_finished,
+                on_charge_max=self.audio.play_charge_ready,
+                on_raise_pet=self.pet.raise_,
+                on_difficulty_changed=self._sync_badminton_difficulty_ui,
+            )
+            self.pet.set_badminton_session(self._badminton)
+        return self._badminton
+
+    def _ensure_radial(self) -> "RadialMenu":
+        if self._radial is None:
+            from ui.radial_menu import RadialMenu
+
+            self._radial = RadialMenu(on_action=self._handle_radial_action)
+        return self._radial
 
     def _ensure_drawer(self) -> "CompanionDrawer":
         if self._drawer is None:
@@ -256,6 +345,12 @@ class LunarVowController:
                 on_daily_checkin=self._handle_daily_checkin,
                 on_fetch_models=self._handle_fetch_models,
                 on_open_persona=self._open_persona_editor,
+                on_check_update=lambda: self._check_update_async(manual=True),
+                on_refresh_weather=lambda c: self._refresh_weather_async(force=True, city_override=c),
+                on_trigger_festival_preview=self._handle_festival_preview,
+                on_set_weather_mode=self._handle_set_weather_mode,
+                on_patch_env_config=self._handle_patch_env_config,
+                on_set_badminton_difficulty=self._handle_set_badminton_difficulty,
             )
             self._drawer.populate_gallery(self.voices.all_lines())
             for turn in self.store.get_state().chat_history[-6:]:
@@ -280,10 +375,19 @@ class LunarVowController:
                 rem = max(0, int(round(self._alarm_at - time.time())))
                 m, s = divmod(rem, 60)
                 self._drawer.set_alarm_status(f"⏰ {m:02d}:{s:02d} 后提醒：{self._alarm_label}", active=True)
+            if self._latest_update_info is not None:
+                self._drawer.set_update_result(self._latest_update_info)
+            self._sync_weather_ui()
             self._sync_drawer_modes()
+            self._sync_badminton_difficulty_ui(self._badminton.difficulty if self._badminton is not None else "normal")
         return self._drawer
 
     def _apply_config(self, cfg: AppConfig) -> None:
+        prev_cfg = getattr(self, "cfg", cfg)
+        prev_w_mode = getattr(prev_cfg, "weather_mode", "auto")
+        prev_w_city = getattr(prev_cfg, "weather_city", "")
+        prev_bday = getattr(prev_cfg, "user_birthday", "")
+
         self.cfg = cfg
         self.audio.set_volume(cfg.volume)
         self.audio.set_muted(cfg.muted)
@@ -298,6 +402,7 @@ class LunarVowController:
         self.pet.set_facing_left(cfg.facing_left)
         self.tray.sync_click_through_lock(cfg.click_through_lock)
         self.tray.sync_muted(cfg.muted)
+        self.tray.sync_weather_mode(cfg.weather_mode)
         if cfg.water_reminder_min > 0:
             if self._next_water_ts is None:
                 self._next_water_ts = time.time() + cfg.water_reminder_min * 60
@@ -309,6 +414,15 @@ class LunarVowController:
             self.pet.set_perf_mode(PerfMode(cfg.perf_mode))
         except ValueError:
             self.pet.set_perf_mode(PerfMode.AUTO)
+
+        self._apply_effective_weather()
+        if cfg.weather_mode == "auto" and (
+            prev_w_mode != "auto" or cfg.weather_city != prev_w_city
+        ):
+            self._refresh_weather_async(force=True)
+        if cfg.user_birthday and cfg.user_birthday != prev_bday:
+            QTimer.singleShot(120, self._trigger_festival_if_due)
+
         if self._drawer is not None:
             self._drawer.highlight_accessories([a.value for a in accs])
             self._drawer.load_config(cfg)
@@ -316,6 +430,7 @@ class LunarVowController:
                 is_api_configured(cfg.api_base_url, self.store.effective_api_key()),
                 infer_default_model(cfg.api_base_url, cfg.model),
             )
+            self._sync_weather_ui()
             self._sync_drawer_modes()
 
     def _handle_scale_changed(self, scale: float) -> None:
@@ -394,15 +509,24 @@ class LunarVowController:
             self._drawer.sync_mode_states(
                 patrol=self.cfg.patrol_enabled,
                 dance=self.pet.is_dancing,
-                ball=self.ball.isVisible(),
+                ball=bool(self._ball is not None and self._ball.isVisible()),
                 toy=self.pet.is_toy_mode,
+                laser=self.pet.is_laser_mode,
+                rain=(self._effective_weather == "rain"),
+                badminton=self.pet.is_badminton_mode,
             )
 
     def _stop_active_modes(self, keep: str = "") -> None:
         if keep != "toy" and self.pet.is_toy_mode:
             self.pet.set_toy_mode(False)
-        if keep != "ball" and self.ball.isVisible():
-            self.ball.dismiss()
+        if keep != "laser" and self.pet.is_laser_mode:
+            self.pet.set_laser_mode(False)
+        if keep != "badminton" and self.pet.is_badminton_mode:
+            self.pet.set_badminton_mode(False)
+            if self._badminton is not None:
+                self._badminton.stop()
+        if keep != "ball" and self._ball is not None and self._ball.isVisible():
+            self._ball.dismiss()
         if keep != "dance" and self.pet.is_dancing:
             self.pet.set_dance_mode(False)
         if keep != "perch" and self.animator.is_perching:
@@ -418,6 +542,7 @@ class LunarVowController:
         new_state = not self.pet.is_toy_mode
         if new_state:
             self._stop_active_modes(keep="toy")
+            self._ensure_butterfly()
         self.pet.set_toy_mode(new_state)
         self._sync_drawer_modes()
         self.audio.play_chime() if new_state else self.audio.play_swoosh()
@@ -427,9 +552,213 @@ class LunarVowController:
             else:
                 self.pet.spawn_emote("♪")
 
+    def _handle_toggle_laser(self) -> None:
+        new_state = not self.pet.is_laser_mode
+        if new_state:
+            self._stop_active_modes(keep="laser")
+            self._ensure_laser()
+        self.pet.set_laser_mode(new_state)
+        self._sync_drawer_modes()
+        self.audio.play_chime() if new_state else self.audio.play_swoosh()
+        if new_state:
+            self.pet.spawn_emote("✨")
+            self._speak_text_bubble("小红点在哪呀…抓住它就不会让人类跑掉喽！（Esc 收起）", PetMood.HAPPY, 2.8)
+
+    def _handle_laser_pounced(self, count: int) -> None:
+        self.audio.play_chime()
+        self.store.add_affection(2)
+        self._refresh_bond_ui()
+        if count in (1, 5, 10) and self.can_speak_action("laser"):
+            msg = "抓到小红点啦！" if count == 1 else f"扑中 {count} 次啦，人类手速好快~"
+            self._speak_text_bubble(msg, PetMood.CHEER, 2.0)
+
+    def _handle_toggle_badminton(self) -> None:
+        if self.pet.is_badminton_mode or (self._badminton is not None and self._badminton.is_active):
+            self.pet.set_badminton_mode(False)
+            if self._badminton is not None:
+                self._badminton.stop()
+            self._sync_drawer_modes()
+            self.audio.play_swoosh()
+            return
+        self._stop_active_modes(keep="badminton")
+        if self._drawer is not None and self._drawer.isVisible():
+            self._drawer.hide()
+        self.animator.clear_special_states()
+        screen = QGuiApplication.screenAt(self.pet.geometry().center()) or QGuiApplication.primaryScreen()
+        geo = screen.availableGeometry() if screen else self.pet.geometry()
+        sr = self.pet._sprite_rect()
+        cur_cx = self.pet.x() + sr.center().x()
+        # Ensure Luna begins cleanly inside her right half-court across the net
+        if cur_cx < geo.center().x() + 90.0:
+            home_cx = geo.center().x() + (geo.right() - 72 - geo.center().x()) * 0.54
+            min_x, max_x = self.pet._walk_bounds(geo)
+            tx = max(float(min_x), min(float(max_x), home_cx - sr.center().x()))
+            ty = float(geo.bottom() - self.pet.height() - 4)
+            self.pet._move_f(tx, ty)
+            self.pet._emit_anchor()
+        self.pet.set_facing_left(True)
+        st = self.store.get_state()
+        bd = self._ensure_badminton()
+        self.pet.set_badminton_mode(True)
+        bd.start(
+            geo,
+            self.pet.x() + sr.center().x(),
+            self.pet.y() + sr.center().y(),
+            best_rally=st.badminton_best_rally,
+        )
+        self._sync_drawer_modes()
+        self.audio.play_chime()
+        self.pet.spawn_emote("🏸")
+        self._speak_text_bubble(
+            "开打啦！A/D 移动、W 跳杀、空格/J 长按蓄力配合方向控球路，K 轻吊、Shift 冲刺，Esc 退出~",
+            PetMood.HAPPY,
+            3.6,
+        )
+
+    def _handle_set_badminton_difficulty(self, diff: str) -> None:
+        bd = self._ensure_badminton()
+        bd.set_difficulty(diff)
+        self._sync_badminton_difficulty_ui(bd.difficulty)
+
+    def _sync_badminton_difficulty_ui(self, diff: str) -> None:
+        if self._drawer is not None:
+            self._drawer.sync_badminton_difficulty(diff)
+
+    def _handle_badminton_player_hit(self, rally: int, is_smash: bool, is_ultimate: bool = False) -> None:
+        self.audio.play_racket_hit(smash=is_smash, ultimate=is_ultimate)
+
+    def _handle_badminton_luna_hit(self, rally: int, is_smash: bool) -> None:
+        self.audio.play_racket_hit(smash=is_smash)
+        self.store.add_affection(2)
+        self._refresh_bond_ui()
+        if rally in (5, 10, 15, 20) or (rally >= 10 and rally % 10 == 0):
+            self.pet.spawn_celebration_hearts()
+            self._speak_text_bubble(f"厉害！已经连打 {rally} 拍了，看招~", PetMood.CHEER, 1.8)
+
+    def _handle_badminton_net_touch(self, is_fault: bool) -> None:
+        self.audio.play_net_thud()
+
+    def _handle_badminton_point(self, player_won: bool, rally: int, p_score: int, l_score: int) -> None:
+        _st, is_record = self.store.record_badminton_rally(rally)
+        self._refresh_bond_ui()
+        if player_won:
+            self.audio.play_swoosh()
+            self.animator.set_mood(PetMood.POUT, hold_sec=2.6, force=True)
+            msg = f"唔…居然被人类拿下这分了（{p_score}:{l_score}），再来！"
+            if is_record and rally >= 4:
+                msg = f"新纪录 {rally} 拍！这球算人类赢（{p_score}:{l_score}）~"
+            self._speak_text_bubble(msg, PetMood.POUT, 2.2)
+        else:
+            self.audio.play_chime()
+            self.animator.trigger_cheer(2.0)
+            self.pet.spawn_celebration_hearts()
+            msg = f"嘻嘻，这球我得分啦（{p_score}:{l_score}）~"
+            if is_record and rally >= 4:
+                msg = f"新纪录 {rally} 拍！我拿下这分喽（{p_score}:{l_score}）~"
+            self._speak_text_bubble(msg, PetMood.CHEER, 2.2)
+
+    def _handle_badminton_match_finished(self, player_won: bool, p_score: int, l_score: int, best_rally: int) -> None:
+        self.store.record_badminton_match(player_won, best_rally)
+        self._refresh_bond_ui()
+        self.audio.play_chime()
+        if player_won:
+            self.animator.set_mood(PetMood.POUT, hold_sec=4.0, force=True)
+            self.pet.spawn_emote("💢")
+            self._speak_text_bubble(
+                f"唔…竟然被人类 {p_score}:{l_score} 赢下本局了！点「再来一局」，我要扳回来！",
+                PetMood.POUT,
+                4.0,
+            )
+        else:
+            self.animator.trigger_cheer(3.6)
+            self.pet.spawn_celebration_hearts()
+            self._speak_text_bubble(
+                f"耶！{p_score}:{l_score} 我赢下这局啦~ 人类还要再来一局吗？",
+                PetMood.CHEER,
+                3.8,
+            )
+
+    def _handle_badminton_stopped(self) -> None:
+        self.pet.set_badminton_mode(False)
+        self._sync_drawer_modes()
+        self.audio.play_swoosh()
+
+    def _open_minigame_dialog(self) -> None:
+        self.audio.play_swoosh()
+        if self._minigame_dialog is None:
+            from ui.minigame_dialog import MiniGameDialog
+
+            self._minigame_dialog = MiniGameDialog(
+                on_rps_choice=self._handle_rps_choice,
+                on_quiz_answer=self._handle_quiz_answer,
+            )
+        st = self.store.get_state()
+        self._minigame_dialog.sync_bond(st)
+        anchor = (
+            QRectF(self._drawer.geometry())
+            if self._drawer is not None and self._drawer.isVisible()
+            else QRectF(self.pet.geometry())
+        )
+        scr = QGuiApplication.screenAt(anchor.center().toPoint()) or self.pet.screen() or QGuiApplication.primaryScreen()
+        screen = scr.availableGeometry() if scr else QRectF(0, 0, 1920, 1080)
+        self._minigame_dialog.show_beside(anchor, QRectF(screen))
+
+    def _handle_rps_choice(self, choice: str) -> None:
+        st_before = self.store.get_state()
+        res = play_rps(choice, satiety=st_before.satiety)
+        if res.outcome == "win":
+            self._rps_streak += 1
+        elif res.outcome == "lose":
+            self._rps_streak = 0
+        st, leveled = self.store.record_minigame(
+            kind="rps",
+            outcome=res.outcome,
+            xp_delta=res.xp_delta,
+            mood_delta=res.mood_delta,
+            satiety_delta=res.satiety_delta,
+        )
+        self.audio.play_chime()
+        self.animator.set_mood(res.mood, hold_sec=3.6, force=True)
+        if res.outcome == "lose":
+            self.pet.spawn_celebration_hearts()
+        elif res.outcome == "win":
+            self.pet.spawn_emote("💢")
+        else:
+            self.pet.spawn_emote("♥")
+        self._speak_text_bubble(res.reply, res.mood, 3.2)
+        if leveled:
+            self.pet.spawn_celebration_hearts()
+        if self._minigame_dialog is not None:
+            self._minigame_dialog.show_rps_result(res, st, self._rps_streak)
+        self._refresh_bond_ui()
+
+    def _handle_quiz_answer(self, q: QuizQuestion, chosen_idx: int) -> None:
+        st_before = self.store.get_state()
+        res = evaluate_quiz_answer(q, chosen_idx, satiety=st_before.satiety)
+        self._quiz_streak = (self._quiz_streak + 1) if res.correct else 0
+        st, leveled = self.store.record_minigame(
+            kind="quiz",
+            outcome="win" if res.correct else "lose",
+            xp_delta=res.xp_delta,
+            mood_delta=res.mood_delta,
+            satiety_delta=res.satiety_delta,
+        )
+        self.audio.play_chime() if res.correct else self.audio.play_heartbeat()
+        self.animator.set_mood(res.mood, hold_sec=3.6, force=True)
+        if res.correct:
+            self.pet.spawn_celebration_hearts()
+        else:
+            self.pet.spawn_emote("💢")
+        self._speak_text_bubble(res.reply, res.mood, 3.4)
+        if leveled:
+            self.pet.spawn_celebration_hearts()
+        if self._minigame_dialog is not None:
+            self._minigame_dialog.show_quiz_result(q, chosen_idx, res, st, self._quiz_streak)
+        self._refresh_bond_ui()
+
     def _handle_toggle_ball(self) -> None:
-        if self.ball.isVisible():
-            self.ball.dismiss()
+        if self._ball is not None and self._ball.isVisible():
+            self._ball.dismiss()
             self._sync_drawer_modes()
             self.audio.play_swoosh()
             return
@@ -437,7 +766,8 @@ class LunarVowController:
         self.animator.clear_special_states()
         cx = self.pet.x() + self.pet.width() * 0.5
         cy = self.pet.y() + self.pet.height() * 0.5
-        self.ball.spawn_near(cx, cy)
+        ball = self._ensure_ball()
+        ball.spawn_near(cx, cy)
         self._sync_drawer_modes()
         self.audio.play_chime()
         self.animator.set_mood(PetMood.HAPPY, hold_sec=4.0, force=True)
@@ -449,7 +779,7 @@ class LunarVowController:
             ended_rally = self.pet._ball_rally
             self.pet._ball_rally = 0
             self._handle_ball_dropped(ended_rally)
-        self.pet.set_ball_window(self.ball)
+        self.pet.set_ball_window(self._ball)
         self._sync_drawer_modes()
 
     def _handle_ball_juggled(self, rally: int) -> None:
@@ -569,6 +899,8 @@ class LunarVowController:
         if self._drawer is not None:
             self._drawer.update_bond(st)
             self._drawer.update_focus(focus)
+        if self._minigame_dialog is not None:
+            self._minigame_dialog.sync_bond(st)
 
     def _play_prebaked_line(
         self,
@@ -693,7 +1025,7 @@ class LunarVowController:
 
     def _handle_right_click(self, global_pos: QPointF) -> None:
         self.audio.play_swoosh()
-        self.radial.popup_at(global_pos)
+        self._ensure_radial().popup_at(global_pos)
 
     def _handle_radial_action(self, key: str) -> None:
         if key == "peek":
@@ -787,6 +1119,14 @@ class LunarVowController:
             self._play_prebaked_line("action_peek")
         elif action == "toy":
             self._handle_toggle_toy()
+        elif action == "laser":
+            self._handle_toggle_laser()
+        elif action == "badminton":
+            self._handle_toggle_badminton()
+        elif action == "toggle_rain":
+            self._handle_toggle_rain()
+        elif action == "minigame":
+            self._open_minigame_dialog()
         elif action == "waltz":
             self._stop_active_modes()
             self._sync_drawer_modes()
@@ -934,6 +1274,173 @@ class LunarVowController:
         if self._drawer is not None:
             self._drawer.set_fetched_models(ok, list(models) if isinstance(models, list) else [], msg)
 
+    def _apply_effective_weather(self) -> None:
+        mode = str(getattr(self.cfg, "weather_mode", "auto") or "auto").strip().lower()
+        if mode == "auto":
+            visual = self._live_weather_snap.condition if (self._live_weather_snap and self._live_weather_snap.ok) else "clear"
+            if visual == "cloudy":
+                visual = "clear"
+        elif mode in ("clear", "rain", "snow", "off"):
+            visual = mode
+        else:
+            visual = "clear"
+        self._effective_weather = visual
+        self.pet.set_weather_effect(visual)
+        phase = compute_day_phase(datetime.datetime.now().hour)
+        self.pet.set_night_ambient(phase in ("evening", "late_night", "midnight"))
+        self._sync_weather_ui()
+
+    def _sync_weather_ui(self) -> None:
+        if self._drawer is None:
+            return
+        mode = str(getattr(self.cfg, "weather_mode", "auto") or "auto").strip().lower()
+        if mode != "auto":
+            labels = {
+                "clear": "已手动锁定：☀️ 晴朗微风",
+                "rain": "已手动切换：🌧 下雨（绯红小伞 + 雨丝）",
+                "snow": "已手动切换：❄️ 下雪（微雪特效）",
+                "off": "已关闭额外天气特效",
+            }
+            self._drawer.set_weather_status(labels.get(mode, "晴朗"), ok=True)
+            return
+        snap = self._live_weather_snap
+        if snap is None:
+            self._drawer.set_weather_status("自动模式：等待获取实况天气…", ok=True)
+        elif snap.ok:
+            temp_part = f" {snap.temp_c:.0f}°C" if snap.temp_c is not None else ""
+            city_part = f"{snap.city} · " if snap.city else ""
+            self._drawer.set_weather_status(f"实况：{city_part}{snap.description_zh}{temp_part} ({snap.source})", ok=True)
+        else:
+            self._drawer.set_weather_status(snap.error or "实况获取失败，暂按晴朗微风展示", ok=False)
+
+    def _refresh_weather_async(self, force: bool = False, city_override: Optional[str] = None) -> None:
+        city = (self.cfg.weather_city if city_override is None else city_override).strip()
+        if not force and self.cfg.weather_mode != "auto":
+            return
+        if self._weather_fetching:
+            return
+        now = time.time()
+        if not force and (now - self._last_weather_fetch_ts) < 1700.0:
+            return
+        self._weather_fetching = True
+        self._last_weather_fetch_ts = now
+        if self._drawer is not None:
+            self._drawer.set_weather_status("⏳ 正在刷新实时天气…", ok=True)
+
+        def _worker() -> None:
+            snap = fetch_weather(city=city)
+            self.bus.weather_fetched.emit(snap)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_weather_fetched(self, snap: object) -> None:
+        self._weather_fetching = False
+        if isinstance(snap, WeatherSnapshot):
+            self._live_weather_snap = snap
+        self._apply_effective_weather()
+
+    def _check_update_async(self, manual: bool = False) -> None:
+        if not manual and not getattr(self.cfg, "auto_check_updates", True):
+            return
+        if self._update_checking:
+            return
+        self._update_checking = True
+        if self._drawer is not None:
+            self._drawer.set_update_checking()
+
+        def _worker() -> None:
+            info = check_github_update(current_version=APP_VERSION)
+            self.bus.update_check_finished.emit(info, manual)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_check_finished(self, info: object, manual: bool) -> None:
+        self._update_checking = False
+        if not isinstance(info, UpdateInfo):
+            return
+        self._latest_update_info = info
+        if self._drawer is not None:
+            self._drawer.set_update_result(info)
+        if info.ok and info.has_update:
+            self.pet.spawn_celebration_hearts()
+            self._speak_text_bubble(
+                f"发现新版本 {info.latest_version} 啦！打开「调律」里的更新按钮就能去下载~",
+                PetMood.HAPPY,
+                4.5,
+            )
+        elif manual:
+            if info.ok:
+                self._speak_text_bubble(f"当前已是最新版本 {info.latest_version} 啦~", PetMood.HAPPY, 2.8)
+            else:
+                self._speak_text_bubble(info.error or "暂时连不上 GitHub，稍后再试试吧~", PetMood.POUT, 3.0)
+
+    def _present_festival_event(self, ev: FestivalEvent, award_xp: bool, play_wave: bool) -> None:
+        if award_xp:
+            self.store.mark_festival_celebrated(ev.key)
+        if play_wave:
+            self.pet.trigger_wave(2.8)
+        self.audio.play_chime()
+        self.pet.spawn_festival_celebration(ev.emote)
+        bubble_msg = f"【{ev.title}】\n{ev.message}"
+        if ev.voice_line_id:
+            self._play_event_line(ev.voice_line_id, bubble_msg, ev.mood, 5.2, custom_bubble_text=bubble_msg)
+        else:
+            self.animator.set_mood(ev.mood, hold_sec=5.5, force=True)
+            self._speak_text_bubble(bubble_msg, ev.mood, 5.2)
+        self._refresh_bond_ui()
+
+    def _trigger_festival_if_due(self) -> None:
+        ev = check_special_day(datetime.date.today(), self.cfg.user_birthday)
+        if ev is None:
+            return
+        if self.store.get_state().last_festival_key == ev.key:
+            return
+        self._present_festival_event(ev, award_xp=True, play_wave=True)
+
+    def _handle_set_weather_mode(self, mode: str) -> None:
+        clean = str(mode or "auto").strip().lower()
+        if clean not in ("auto", "clear", "rain", "snow", "off"):
+            clean = "auto"
+        cfg = self.store.update_config(weather_mode=clean)
+        self._apply_config(cfg)
+        self.audio.play_swoosh() if clean == "off" else self.audio.play_chime()
+
+    def _handle_patch_env_config(self, patch: dict) -> None:
+        if not patch:
+            return
+        cfg = self.store.update_config(**patch)
+        self._apply_config(cfg)
+
+    def _handle_toggle_rain(self) -> None:
+        cur_mode = str(getattr(self.cfg, "weather_mode", "auto") or "auto").strip().lower()
+        if self._effective_weather == "rain":
+            restore = self._before_rain_mode if self._before_rain_mode in ("clear", "off") else "off"
+            cfg = self.store.update_config(weather_mode=restore)
+            self._apply_config(cfg)
+            self.audio.play_swoosh()
+            self._speak_text_bubble("雨停了，把小伞先收好啦~", PetMood.HAPPY, 2.2)
+        else:
+            self._before_rain_mode = cur_mode if cur_mode in ("clear", "off") else "clear"
+            cfg = self.store.update_config(weather_mode="rain")
+            self._apply_config(cfg)
+            self.audio.play_chime()
+            self._speak_text_bubble("撑起哥特小伞陪你听雨~", PetMood.HAPPY, 2.4)
+
+    def _handle_festival_preview(self) -> None:
+        ev = check_special_day(datetime.date.today(), self.cfg.user_birthday)
+        if ev is not None:
+            is_first = self.store.get_state().last_festival_key != ev.key
+            self._present_festival_event(ev, award_xp=is_first, play_wave=True)
+            return
+        preview = FestivalEvent(
+            key="preview",
+            title="🎂 生日与节日彩蛋预览",
+            mood=PetMood.CHEER,
+            message="在「调律」填上你的生日 (MM-DD) 并保存，生日和节日当天一睁眼就能收到我的专属惊喜哦~",
+            emote="🎉",
+        )
+        self._present_festival_event(preview, award_xp=False, play_wave=True)
+
     def _open_persona_editor(self) -> None:
         self.audio.play_swoosh()
         if self._persona_dialog is None:
@@ -966,6 +1473,9 @@ class LunarVowController:
         scr = QGuiApplication.screenAt(sr.center()) or self.pet.screen() or QGuiApplication.primaryScreen()
         screen = scr.availableGeometry() if scr else QRectF(0, 0, 1920, 1080)
         drawer.show_beside(QRectF(sr), QRectF(screen), tab_key=tab_key)
+        if not self._metrics_timer.isActive():
+            self._metrics_timer.start()
+        self._sample_metrics()
 
     def _handle_user_chat(self, user_text: str) -> None:
         if self._drawer is not None:
@@ -1009,6 +1519,7 @@ class LunarVowController:
 
     def _start_focus(self, minutes: int) -> None:
         self.watcher.start_focus(minutes)
+        self._watch_timer.setInterval(3000)
         if not self._countdown_timer.isActive():
             self._countdown_timer.start()
         self._refresh_bond_ui()
@@ -1016,6 +1527,7 @@ class LunarVowController:
 
     def _stop_focus(self) -> None:
         self.watcher.stop_focus()
+        self._watch_timer.setInterval(4000)
         if self._alarm_at is None:
             self._countdown_timer.stop()
         self._refresh_bond_ui()
@@ -1075,6 +1587,7 @@ class LunarVowController:
 
         # Focus Guard events ALWAYS take priority and are never dropped by timers below
         if line_id == "focus_done":
+            self._watch_timer.setInterval(4000)
             self.store.add_affection(35, event="focus", line_id=line_id)
             self.pet.spawn_celebration_hearts()
             self._play_prebaked_line(line_id)
@@ -1117,12 +1630,21 @@ class LunarVowController:
                 return
 
         playing_mode = (
-            self.ball.isVisible()
+            (self._ball is not None and self._ball.isVisible())
             or self.pet.is_toy_mode
+            or self.pet.is_laser_mode
+            or self.pet.is_badminton_mode
             or self.pet.is_dancing
             or self.pet._drag_active
             or self.animator.is_blood_moon
         )
+        self.pet.set_fullscreen_throttled(False if playing_mode else is_foreground_fullscreen())
+
+        phase = compute_day_phase(now_dt.hour)
+        self.pet.set_night_ambient(phase in ("evening", "late_night", "midnight"))
+        if self.cfg.weather_mode == "auto" and (now - self._last_weather_fetch_ts) >= 1800.0:
+            self._refresh_weather_async(force=False)
+        self._trigger_festival_if_due()
 
         if line_id:
             if line_id == "idle_sleepy":
@@ -1136,11 +1658,33 @@ class LunarVowController:
                 self.animator.set_mood(PetMood.SLEEPY, hold_sec=10.0)
         elif snap.idle_seconds < 30.0 and self._was_afk_sleepy:
             self._was_afk_sleepy = False
-            if self.animator.mood == PetMood.SLEEPY and not self._mood_locked:
+            if self.animator.mood == PetMood.SLEEPY and not self._mood_locked and phase != "midnight":
                 self.animator.set_mood(PetMood.IDLE, hold_sec=4.0, force=True)
+
+        # Late-night (00:00–05:00) gentle sleepy companionship & caring sleep nudge
+        if (
+            getattr(self.cfg, "late_night_sleepy_enabled", True)
+            and phase == "midnight"
+            and not playing_mode
+            and not self._mood_locked
+            and not self.audio.is_speaking
+        ):
+            if self.animator.mood != PetMood.SLEEPY and not self.animator.has_timed_action and not self.pet._hovered:
+                self.animator.set_mood(PetMood.SLEEPY, hold_sec=12.0)
+            if (now - self._last_midnight_nudge_ts) >= 1500.0 and not self.pet._drag_active:
+                self._last_midnight_nudge_ts = now
+                if self.can_speak_action("midnight", now) and self.voices.get_line("greet_midnight") is not None:
+                    self._play_prebaked_line("greet_midnight")
+                else:
+                    self._speak_text_bubble(
+                        f"都已经凌晨 {now_dt.hour} 点啦…人类快去休息吧，月下会在梦里陪着你的~",
+                        PetMood.SLEEPY,
+                        4.2,
+                    )
 
     def _sample_metrics(self) -> None:
         if self._drawer is None or not self._drawer.isVisible():
+            self._metrics_timer.stop()
             return
         rss_mb = self._proc.memory_info().rss / (1024 * 1024)
         cpu_pct = self._proc.cpu_percent(interval=None) / max(1, psutil.cpu_count() or 1)
@@ -1150,13 +1694,23 @@ class LunarVowController:
         if self.pet.isVisible():
             self.pet.hide()
             self.bubble.hide()
-            self.butterfly.stop()
-            self.ball.dismiss()
+            if self._butterfly is not None:
+                self._butterfly.stop()
+            if self._laser is not None:
+                self._laser.stop()
+            if self._badminton is not None:
+                self._badminton.stop()
+            if self._ball is not None:
+                self._ball.dismiss()
             if self._drawer is not None:
                 self._drawer.hide()
+            self._metrics_timer.stop()
             if self._persona_dialog is not None:
                 self._persona_dialog.hide()
-            self.radial.hide()
+            if self._minigame_dialog is not None:
+                self._minigame_dialog.hide()
+            if self._radial is not None:
+                self._radial.hide()
         else:
             self.pet.show()
             self.pet.raise_()
@@ -1172,16 +1726,37 @@ class LunarVowController:
         except Exception:
             pass
         try:
-            self.butterfly.stop()
+            self._metrics_timer.stop()
         except Exception:
             pass
         try:
-            self.ball.dismiss()
+            if self._butterfly is not None:
+                self._butterfly.stop()
+        except Exception:
+            pass
+        try:
+            if self._laser is not None:
+                self._laser.stop()
+        except Exception:
+            pass
+        try:
+            if self._badminton is not None:
+                self._badminton.stop()
+        except Exception:
+            pass
+        try:
+            if self._ball is not None:
+                self._ball.dismiss()
         except Exception:
             pass
         try:
             if self._persona_dialog is not None:
                 self._persona_dialog.close()
+        except Exception:
+            pass
+        try:
+            if self._minigame_dialog is not None:
+                self._minigame_dialog.close()
         except Exception:
             pass
         try:
@@ -1210,6 +1785,8 @@ def _check_single_instance() -> Optional[QLocalServer]:
 
 def main() -> int:
     os.chdir(EXE_DIR if IS_FROZEN else RESOURCE_ROOT)
+    if sys.platform == "win32":
+        os.environ.setdefault("QT_QPA_PLATFORM", "windows:fontengine=gdi")
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("LunarVowDesktopPet")

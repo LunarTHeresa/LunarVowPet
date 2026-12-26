@@ -6,7 +6,7 @@ import math
 import random
 import time
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Sequence, Tuple
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient
@@ -113,6 +113,38 @@ def _bake_spark_stamp() -> QPixmap:
     return pm
 
 
+def _bake_snow_stamp() -> QPixmap:
+    pm = QPixmap(20, 20)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    grad = QRadialGradient(10, 10, 9)
+    grad.setColorAt(0.0, QColor(255, 255, 255, 245))
+    grad.setColorAt(0.45, QColor(222, 240, 255, 195))
+    grad.setColorAt(1.0, QColor(200, 228, 255, 0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(grad)
+    p.drawEllipse(1, 1, 18, 18)
+    p.end()
+    return pm
+
+
+def _bake_radial_glow(size: int, stops: Sequence[Tuple[float, QColor]]) -> QPixmap:
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    half = size * 0.5
+    grad = QRadialGradient(half, half, half)
+    for pos, col in stops:
+        grad.setColorAt(pos, col)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(grad)
+    p.drawEllipse(QPointF(half, half), half, half)
+    p.end()
+    return pm
+
+
 class VfxEngine:
     """Manages ambient petals/bats, Blood Moon eclipse, comic emotes, and snack props."""
 
@@ -137,10 +169,42 @@ class VfxEngine:
         self._homu_crescent_until = 0.0
         self._homu_crescent_alpha = 0.0
         self._waltz_until = 0.0
+        self._weather_effect = "clear"
+        self._night_ambient = False
 
         self._petal_stamp = _bake_petal_stamp()
         self._heart_stamp = _bake_heart_stamp()
         self._spark_stamp = _bake_spark_stamp()
+        self._snow_stamp = _bake_snow_stamp()
+        self._aura_stamp = _bake_radial_glow(
+            128,
+            (
+                (0.0, QColor(235, 42, 88, 92)),
+                (0.55, QColor(150, 18, 50, 41)),
+                (1.0, QColor(40, 0, 16, 0)),
+            ),
+        )
+        self._night_stamp = _bake_radial_glow(
+            128,
+            (
+                (0.0, QColor(255, 224, 152, 46)),
+                (0.55, QColor(210, 128, 178, 22)),
+                (1.0, QColor(210, 128, 178, 0)),
+            ),
+        )
+        self._frost_stamp = _bake_radial_glow(
+            128,
+            (
+                (0.0, QColor(208, 232, 255, 48)),
+                (0.65, QColor(180, 218, 255, 22)),
+                (1.0, QColor(180, 218, 255, 0)),
+            ),
+        )
+        self._glow_src = QRectF(0.0, 0.0, 128.0, 128.0)
+        self._emote_font = QFont("Microsoft YaHei UI", 11, QFont.Weight.Bold)
+        self._emote_bg = QColor(255, 244, 247, 242)
+        self._emote_border_pen = QPen(QColor(226, 62, 102, 230), 1.6)
+        self._emote_text_pen = QColor(196, 26, 68)
 
         self._seed_ambient()
 
@@ -153,6 +217,41 @@ class VfxEngine:
 
     def set_perf_mode(self, mode: PerfMode) -> None:
         self._perf_mode = mode
+
+    def set_weather_effect(self, effect: str) -> None:
+        clean = str(effect or "clear").strip().lower()
+        if clean != self._weather_effect:
+            self._weather_effect = clean
+            self._particles = [p for p in self._particles if p.kind not in ("rain", "snow")]
+
+    def set_night_ambient(self, active: bool) -> None:
+        self._night_ambient = bool(active)
+
+    def spawn_festival_burst(self, cx: float, cy: float, emote: str = "🎉") -> None:
+        """Spawn celebratory festival/birthday sparks, hearts & petals."""
+        cap = max(6, int(14 * self._budget_scale()))
+        for i in range(cap):
+            ang = (i / cap) * math.tau + random.uniform(-0.18, 0.18)
+            spd = random.uniform(65.0, 155.0)
+            kind = ("spark", "heart", "petal")[i % 3]
+            self._particles.append(
+                Particle(
+                    kind=kind,
+                    layer=1 if i % 2 == 0 else 0,
+                    x=cx + random.uniform(-14.0, 14.0) * self._scale,
+                    y=cy + random.uniform(-24.0, 10.0) * self._scale,
+                    vx=math.cos(ang) * spd,
+                    vy=math.sin(ang) * spd - 35.0,
+                    size=random.uniform(0.60, 1.05),
+                    angle=random.uniform(0, 360),
+                    spin=random.uniform(-130, 130),
+                    phase=random.uniform(0, math.tau),
+                    age=0.0,
+                    life=random.uniform(1.1, 2.2),
+                )
+            )
+        s = self._scale
+        self.spawn_emote(emote or "🎉", min(self._w - 28.0 * s, cx + 68.0 * s), max(38.0 * s, cy - 102.0 * s), life=2.6)
 
     def _budget_scale(self) -> float:
         return 0.42 if self._perf_mode == PerfMode.ECO else 1.0
@@ -376,7 +475,7 @@ class VfxEngine:
             or self._toy_active
             or time.time() < self._summon_until
             or len(self._arcs) > 0
-            or len(self._emotes) > 0
+            or any(e.symbol != "Zzz" for e in self._emotes)
             or self._snack is not None
         )
 
@@ -457,7 +556,7 @@ class VfxEngine:
 
         self._emotes = [ComicEmote(e.symbol, e.x, e.y - dt * 11.0, e.age + dt, e.life) for e in self._emotes if e.age + dt < e.life]
 
-        target_petals = int(10 * self._budget_scale()) + 3
+        target_petals = 2 if self._weather_effect == "off" else (int(10 * self._budget_scale()) + 3)
         active_petals = sum(1 for p in self._particles if p.kind == "petal")
         if active_petals < target_petals and random.random() < dt * 2.4:
             self._particles.append(
@@ -476,6 +575,48 @@ class VfxEngine:
                     life=random.uniform(7.0, 12.0),
                 )
             )
+        if self._weather_effect == "rain":
+            target_rain = max(7, int(18 * self._budget_scale()))
+            active_rain = sum(1 for p in self._particles if p.kind == "rain")
+            if active_rain < target_rain:
+                for _ in range(min(3, target_rain - active_rain)):
+                    if random.random() < dt * 22.0 or active_rain < target_rain // 2:
+                        self._particles.append(
+                            Particle(
+                                kind="rain",
+                                layer=0 if random.random() < 0.65 else 1,
+                                x=random.uniform(16, self._w - 16),
+                                y=random.uniform(-18, self._h * 0.28),
+                                vx=random.uniform(-28.0, -16.0),
+                                vy=random.uniform(260.0, 345.0),
+                                size=random.uniform(0.75, 1.15),
+                                angle=0.0,
+                                spin=0.0,
+                                phase=0.0,
+                                age=0.0,
+                                life=1.8,
+                            )
+                        )
+        elif self._weather_effect == "snow":
+            target_snow = max(6, int(16 * self._budget_scale()))
+            active_snow = sum(1 for p in self._particles if p.kind == "snow")
+            if active_snow < target_snow and random.random() < dt * 8.5:
+                self._particles.append(
+                    Particle(
+                        kind="snow",
+                        layer=random.choice((0, 1)),
+                        x=random.uniform(18, self._w - 18),
+                        y=-12.0,
+                        vx=random.uniform(-14.0, 14.0),
+                        vy=random.uniform(26.0, 46.0),
+                        size=random.uniform(0.45, 0.95),
+                        angle=0.0,
+                        spin=0.0,
+                        phase=random.uniform(0, math.tau),
+                        age=0.0,
+                        life=random.uniform(7.5, 11.5),
+                    )
+                )
         if random.random() < dt * 0.25 * self._budget_scale():
             left_side = random.random() < 0.5
             self._particles.append(
@@ -505,6 +646,13 @@ class VfxEngine:
                 p.x += (p.vx + sway) * dt
                 p.y += p.vy * dt
                 p.angle += p.spin * dt
+            elif p.kind == "snow":
+                sway = math.sin(self._time * 1.9 + p.phase) * 18.0
+                p.x += (p.vx + sway) * dt
+                p.y += p.vy * dt
+            elif p.kind == "rain":
+                p.x += p.vx * dt
+                p.y += p.vy * dt
             elif p.kind == "bat":
                 p.x += p.vx * dt
                 p.y += (p.vy + math.sin(self._time * 9.0 + p.phase) * 26.0) * dt
@@ -522,15 +670,24 @@ class VfxEngine:
     def paint_back(self, painter: QPainter, cx: float, cy: float, aura_energy: float) -> None:
         painter.save()
         s = self._scale
+        if self._weather_effect == "snow":
+            fr = 132.0 * s
+            painter.drawPixmap(QRectF(cx - fr, cy - fr, fr * 2.0, fr * 2.0), self._frost_stamp, self._glow_src)
+        if self._night_ambient:
+            pulse = 0.55 + 0.45 * math.sin(self._time * 1.8)
+            nr = 118.0 * s
+            nx = cx - 28.0 * s
+            ny = cy - 68.0 * s
+            painter.setOpacity(pulse)
+            painter.drawPixmap(QRectF(nx - nr, ny - nr, nr * 2.0, nr * 2.0), self._night_stamp, self._glow_src)
+            painter.setOpacity(1.0)
+
         radius = (105.0 + aura_energy * 48.0) * s
-        aura = QRadialGradient(cx, cy - 8.0 * s, radius)
-        alpha_core = int(32 + aura_energy * 60)
-        aura.setColorAt(0.0, QColor(235, 42, 88, alpha_core))
-        aura.setColorAt(0.55, QColor(150, 18, 50, int(alpha_core * 0.45)))
-        aura.setColorAt(1.0, QColor(40, 0, 16, 0))
+        ay = cy - 8.0 * s
+        painter.setOpacity(min(1.0, (32.0 + aura_energy * 60.0) / 92.0))
+        painter.drawPixmap(QRectF(cx - radius, ay - radius, radius * 2.0, radius * 2.0), self._aura_stamp, self._glow_src)
+        painter.setOpacity(1.0)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(aura)
-        painter.drawEllipse(QPointF(cx, cy - 8.0 * s), radius, radius)
 
         if self.is_dancing:
             pulse = 0.72 + 0.28 * math.sin(self._time * 6.7)
@@ -632,11 +789,11 @@ class VfxEngine:
             painter.translate(em.x, em.y)
             painter.scale(scale, scale)
             pill = QRectF(-20, -15, 40, 28)
-            painter.setBrush(QColor(255, 244, 247, 242))
-            painter.setPen(QPen(QColor(226, 62, 102, 230), 1.6))
+            painter.setBrush(self._emote_bg)
+            painter.setPen(self._emote_border_pen)
             painter.drawRoundedRect(pill, 12.0, 12.0)
-            painter.setPen(QColor(196, 26, 68))
-            painter.setFont(QFont("Microsoft YaHei UI", 11, QFont.Weight.Bold))
+            painter.setPen(self._emote_text_pen)
+            painter.setFont(self._emote_font)
             painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, em.symbol)
             painter.restore()
 
@@ -747,6 +904,14 @@ class VfxEngine:
             if p.kind == "bat":
                 flap = math.sin(self._time * 16.0 + p.phase)
                 self._draw_bat(painter, 10.0 * p.size, flap)
+            elif p.kind == "rain":
+                dx_r = p.vx * 0.045 * p.size * self._scale
+                dy_r = p.vy * 0.045 * p.size * self._scale
+                painter.setPen(QPen(QColor(206, 232, 255, int(195 * fade)), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawLine(QPointF(0.0, 0.0), QPointF(dx_r, dy_r))
+            elif p.kind == "snow":
+                painter.scale(p.size * self._scale, p.size * self._scale)
+                painter.drawPixmap(-10, -10, self._snow_stamp)
             else:
                 painter.rotate(p.angle)
                 if p.kind == "petal":

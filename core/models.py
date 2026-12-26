@@ -106,6 +106,11 @@ class AppConfig:
     voice_cooldown_sec: int = 60
     facing_left: bool = False
     custom_system_prompt: str = ""
+    auto_check_updates: bool = True
+    weather_mode: str = "auto"   # "auto" | "clear" | "rain" | "snow" | "off"
+    weather_city: str = ""
+    user_birthday: str = ""      # "MM-DD", e.g. "05-20"
+    late_night_sleepy_enabled: bool = True
     has_api_key: bool = False
 
 
@@ -128,7 +133,16 @@ class BondState:
     last_checkin_date: str = ""
     checkin_streak: int = 0
     ball_best_rally: int = 0
+    badminton_best_rally: int = 0
+    badminton_wins: int = 0
+    badminton_losses: int = 0
     total_fortunes: int = 0
+    last_festival_key: str = ""
+    rps_wins: int = 0
+    rps_losses: int = 0
+    rps_draws: int = 0
+    quiz_correct: int = 0
+    quiz_total: int = 0
     unlocked_lines: List[str] = field(default_factory=lambda: ["official_memory", "greet_hello"])
     chat_history: List[Dict[str, Any]] = field(default_factory=list)
 

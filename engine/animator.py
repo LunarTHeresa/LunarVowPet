@@ -132,6 +132,8 @@ class RenderPose:
     shadow_scale: float = 1.0
     shadow_alpha: float = 0.34
     air_tilt_deg: float = 0.0
+    holding_racket: bool = False
+    racket_smash_glow: float = 0.0
 
 
 class PetAnimator:
@@ -183,6 +185,10 @@ class PetAnimator:
         self._action_dur = 0.0
         self._kick_side = 1
         self._holding_homu = False
+        self._weather_effect = "clear"
+        self._laser_tilt_deg = 0.0
+        self._badminton_mode = False
+        self._badminton_smash = False
 
         # Smoothed articulated bone state
         self._arm_l = 2.0
@@ -324,6 +330,8 @@ class PetAnimator:
         self._air_vy = 0.0
         self._target_tilt = 0.0
         self._locked_mood = None
+        self._badminton_mode = False
+        self._badminton_smash = False
 
     def set_locked_mood(self, mood: Optional[PetMood]) -> None:
         """Lock a preview mood persistently until unlocked or cleared."""
@@ -454,6 +462,14 @@ class PetAnimator:
         """Enable cradling posture whenever the HOMU plush accessory is worn."""
         self._holding_homu = bool(holding)
 
+    def set_weather_effect(self, effect: str) -> None:
+        """Sync active ambient weather ('clear' | 'cloudy' | 'rain' | 'snow' | 'off')."""
+        self._weather_effect = str(effect or "clear")
+
+    def set_laser_tilt(self, deg: float) -> None:
+        """Set subtle head-tilt bias when locking onto the red laser dot."""
+        self._laser_tilt_deg = max(-14.0, min(14.0, float(deg)))
+
     def trigger_waltz(self, duration_sec: float = 6.5) -> None:
         """Joyful open-mouth front ballet/waltz sway with outstretched arms & alternating kicks."""
         if self._dragging:
@@ -552,6 +568,27 @@ class PetAnimator:
         self._action_dur = max(0.2, float(duration_sec))
         self._kick_side = 1 if side >= 0 else -1
         self._squash_vel = 1.35
+
+    def set_badminton_mode(self, active: bool) -> None:
+        """Equip/holster Luna's chibi crimson-gold badminton racket."""
+        self._badminton_mode = bool(active)
+        if not active:
+            self._badminton_smash = False
+            if self._action_kind == "badminton_swing":
+                self._clear_timed_action()
+
+    def trigger_badminton_swing(self, smash: bool = False, duration_sec: float = 0.36) -> None:
+        """Trigger crisp forehand upward clear or overhead smash whip swing."""
+        if self._dragging:
+            return
+        self._badminton_mode = True
+        self._badminton_smash = bool(smash)
+        self._action_kind = "badminton_swing"
+        self._action_elapsed = 0.0
+        self._action_dur = max(0.22, float(duration_sec))
+        self._squash_vel = 1.55 if smash else 1.15
+        if self._locked_mood is None:
+            self.set_mood(PetMood.CHEER if smash else PetMood.HAPPY, hold_sec=1.6, force=True)
 
     def set_dance_mode(self, active: bool, duration_sec: float = 25.0) -> None:
         """Toggle rhythmic idol-hop dance motion around 128 BPM."""
@@ -715,13 +752,14 @@ class PetAnimator:
         hug_homu_active = (not is_drag_state) and self._action_kind == "hug_homu" and self._action_elapsed < self._action_dur
         homu_blocked = (
             is_drag_state
+            or self._badminton_mode
             or self.is_blood_moon
             or self._curr_mood in (PetMood.YANDERE, PetMood.EAT, PetMood.CHEER)
             or self.is_eating
             or self.is_cheering
             or waltz_active
             or self.is_dancing
-            or self._action_kind in ("wave", "twirl", "stretch", "kick")
+            or self._action_kind in ("wave", "twirl", "stretch", "kick", "badminton_swing")
         )
         allow_homu = hug_homu_active or (not homu_blocked)
         waltz_hop = (abs(math.cos(self._time * 4.2)) ** 0.85) * 8.5 if waltz_active else 0.0
@@ -743,6 +781,18 @@ class PetAnimator:
 
         if (self._curr_mood == PetMood.DRAG or self._dragging) and not self._airborne:
             offset_y += math.sin(self._time * 7.5) * 3.5
+
+        snow_shiver = 0.0
+        if (
+            self._weather_effect == "snow"
+            and not is_drag_state
+            and not patrol_active
+            and not self.is_blood_moon
+            and not self.has_timed_action
+            and (self._time % 9.0) < 0.42
+        ):
+            snow_shiver = math.sin(self._time * 34.0) * 1.4
+            offset_x += snow_shiver
 
         aura = min(1.0, voice_bounce * 0.85 + (0.75 if self.is_blood_moon else 0.14))
 
@@ -777,7 +827,10 @@ class PetAnimator:
         elif self._curr_mood == PetMood.POUT:
             mood_head_bias = -2.6
 
-        head_rot_deg = max(-12.0, min(12.0, self._lean_x * 4.5 + math.sin(t * 1.65) * 1.4 + mood_head_bias))
+        head_rot_deg = max(
+            -14.0,
+            min(14.0, self._lean_x * 4.5 + math.sin(t * 1.65) * 1.4 + mood_head_bias + self._laser_tilt_deg),
+        )
         head_dx = self._lean_x * 3.2 + mood_head_dx_bias
         head_dy = (
             -breathe * 1.0
@@ -799,7 +852,7 @@ class PetAnimator:
         t_leg_r_dy = 0.0
         t_leg_l_sy = 1.0
         t_leg_r_sy = 1.0
-        t_torso_rot = math.sin(t * 1.7) * 1.4 + self._lean_x * 3.4
+        t_torso_rot = math.sin(t * 1.7) * 1.4 + self._lean_x * 3.4 + snow_shiver * 0.8
         t_skirt_rot = math.sin(t * 2.0 - 0.3) * 2.0
         t_tail_sway = 3.5 + math.sin(t * 2.2 - 0.55) * 4.2 + voice_bounce * 5.0
         t_tail_l = t_tail_sway - self._tilt * 0.35 - self._drag_inertia * 0.4
@@ -925,6 +978,20 @@ class PetAnimator:
                 t_leg_l_sy = 0.90
                 t_leg_r = -8.0
             t_skirt_rot = -5.5 * self._kick_side
+        elif self._action_kind == "badminton_swing" and self._action_elapsed < self._action_dur:
+            u = max(0.0, min(1.0, self._action_elapsed / max(0.18, self._action_dur)))
+            if self._badminton_smash:
+                t_arm_r = -124.0 + (u ** 0.72) * 148.0
+                t_torso_rot = -10.0 + u * 18.0
+            else:
+                t_arm_r = -92.0 + math.sin(u * math.pi * 0.85) * 96.0
+                t_torso_rot = -6.0 + u * 12.0
+            t_arm_l = 36.0
+            t_leg_l = 9.0
+            t_leg_r = -9.0
+            t_skirt_rot = t_torso_rot * 1.15
+            t_tail_l = 12.0
+            t_tail_r = -12.0
         elif self.is_dancing:
             bar = int(t / 1.88) % 4
             s_ph = math.sin(t * 6.7)
@@ -1034,6 +1101,31 @@ class PetAnimator:
             t_arm_r_dy = 3.5
             t_homu_squish = gentle * 0.35
             t_homu_rot = -4.2 + math.sin(t * 1.9) * 2.0
+        elif (
+            self._badminton_mode
+            and not is_drag_state
+            and not patrol_active
+            and not self._perching
+            and not self.is_blood_moon
+            and not self.has_timed_action
+        ):
+            t_arm_r = -34.0 + math.sin(t * 5.0) * 4.5
+            t_arm_l = 18.0 + math.sin(t * 5.0) * 3.0
+        elif (
+            self._weather_effect == "rain"
+            and not is_drag_state
+            and not patrol_active
+            and not self._perching
+            and not self.is_dancing
+            and not self.is_blood_moon
+            and not self.is_eating
+            and not self.is_cheering
+            and not self.has_timed_action
+            and not waltz_active
+            and not hug_homu_active
+            and self._curr_mood in (PetMood.IDLE, PetMood.HAPPY, PetMood.SHY, PetMood.SLEEPY, PetMood.PAT)
+        ):
+            t_arm_r = -28.0 + math.sin(t * 2.2) * 2.0
 
         alpha_limb = 1.0 - math.exp(-18.0 * dt)
         self._arm_l += (t_arm_l - self._arm_l) * alpha_limb
@@ -1069,7 +1161,15 @@ class PetAnimator:
             ts_leg_b_dy = _eval_cyclic(u_b, _SIDE_DY_F_KEYS)
             ts_leg_f_sy = 1.0 - max(0.0, -ts_leg_f_dy / 160.0)
             ts_leg_b_sy = 1.0 - max(0.0, -ts_leg_b_dy / 160.0)
-            if self._holding_homu and allow_homu:
+            if self._action_kind == "badminton_swing" and self._action_elapsed < self._action_dur:
+                u_sw = max(0.0, min(1.0, self._action_elapsed / max(0.18, self._action_dur)))
+                ts_arm_f = -96.0 + u_sw * 124.0
+                ts_elbow_f = -24.0
+            elif self._badminton_mode:
+                ts_arm_f = -28.0 + math.sin(self._walk_phase * 2.0) * 8.0
+                ts_elbow_f = -36.0
+                ts_arm_b = 20.0 + math.sin(self._walk_phase * 2.0) * 4.0
+            elif self._holding_homu and allow_homu:
                 ts_arm_f = -24.0 + math.sin(self._walk_phase * 2.0) * 3.5
                 ts_elbow_f = -30.0 + math.sin(self._walk_phase * 2.0) * 3.0
                 ts_arm_b = 18.0 + math.sin(self._walk_phase * 2.0) * 3.0
@@ -1078,7 +1178,7 @@ class PetAnimator:
                 ts_elbow_f = _eval_cyclic(u_f, _SIDE_ELBOW_F_KEYS)
                 ts_arm_b = -ts_arm_f * 0.92
             ts_torso_rot = 4.6 + math.sin(self._walk_phase * 2.0 - 0.3) * 2.8
-            ts_head_rot = -1.8 + math.sin(self._walk_phase * 2.0 - 0.9) * 3.8 + self._lean_y * 1.8
+            ts_head_rot = -1.8 + math.sin(self._walk_phase * 2.0 - 0.9) * 3.8 + self._lean_y * 1.8 + self._laser_tilt_deg * 0.45
             ts_skirt_rot = 4.5 + math.sin(self._walk_phase * 2.0 - 0.7) * 5.8
             ts_tail_near = 12.0 + math.sin(self._walk_phase * 2.0 - 1.0) * 9.5
             ts_tail_far = 9.5 + math.sin(self._walk_phase * 2.0 - 1.1) * 8.0
@@ -1194,4 +1294,11 @@ class PetAnimator:
             is_waltzing=waltz_active,
             shadow_scale=shadow_scale,
             shadow_alpha=shadow_alpha,
+            holding_racket=self._badminton_mode and not is_drag_state,
+            racket_smash_glow=(
+                (1.0 if self._badminton_smash else 0.35)
+                * math.sin(max(0.0, min(1.0, self._action_elapsed / max(0.18, self._action_dur))) * math.pi)
+                if (self._action_kind == "badminton_swing" and self._action_elapsed < self._action_dur)
+                else 0.0
+            ),
         )

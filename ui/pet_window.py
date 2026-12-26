@@ -12,21 +12,23 @@ from typing import TYPE_CHECKING, Callable, Deque, List, Optional, Sequence, Tup
 
 import win32gui
 from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
-from PyQt6.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter, QPen, QRadialGradient
+from PyQt6.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter, QPen, QPixmap, QRadialGradient
 from PyQt6.QtWidgets import QWidget
 
 from core.models import AccessoryId, FocusState, PerfMode, PetMood
+from core.paths import RESOURCE_ROOT
 from engine.accessories import paint_head_accessories
 from engine.animator import PetAnimator
 from engine.audio_engine import AudioEngine
 from engine.rig_renderer import ChibiRigRenderer
 from engine.sprite_bank import SpriteBank
 from engine.vfx import VfxEngine
-from services.window_watcher import get_idle_seconds, list_real_user_windows
+from services.window_watcher import get_idle_seconds, get_last_input_tick, list_real_user_windows
 from ui.theme import ACCENT_CRIMSON, ACCENT_GOLD, BG_DARK_TOP, TEXT_PRIMARY, disable_win11_dwm_frame, enforce_fixed_widget_size
 
 if TYPE_CHECKING:
-    from ui.ball_window import DesktopBallWindow, DesktopButterflyWindow
+    from ui.badminton_game import DesktopBadmintonSession
+    from ui.ball_window import DesktopBallWindow, DesktopButterflyWindow, DesktopLaserWindow
 
 GWL_EXSTYLE = -20
 WS_EX_TRANSPARENT = 0x00000020
@@ -57,6 +59,9 @@ class PetWindow(QWidget):
         on_edge_peeked: Optional[Callable[[], None]] = None,
         on_ball_juggled: Optional[Callable[[int], None]] = None,
         on_ball_dropped: Optional[Callable[[int], None]] = None,
+        on_laser_pounced: Optional[Callable[[int], None]] = None,
+        on_laser_stopped: Optional[Callable[[], None]] = None,
+        on_badminton_stopped: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(None)
         self._sprites = sprites
@@ -79,12 +84,16 @@ class PetWindow(QWidget):
         self._on_edge_peeked = on_edge_peeked
         self._on_ball_juggled = on_ball_juggled
         self._on_ball_dropped = on_ball_dropped
+        self._on_laser_pounced = on_laser_pounced
+        self._on_laser_stopped = on_laser_stopped
+        self._on_badminton_stopped = on_badminton_stopped
 
         self._scale = 1.0
         self._target_w = 410
         self._target_h = 470
         self._rig = ChibiRigRenderer()
         self._perf_mode = PerfMode.AUTO
+        self._fullscreen_throttled = False
         self._always_on_top = True
         self._patrol_enabled = False
         self._patrol_dir = -1
@@ -110,6 +119,16 @@ class PetWindow(QWidget):
         self._edge_peek_geo = None
         self._butterfly: Optional["DesktopButterflyWindow"] = None
         self._ball: Optional["DesktopBallWindow"] = None
+        self._laser: Optional["DesktopLaserWindow"] = None
+        self._badminton: Optional["DesktopBadmintonSession"] = None
+        self._laser_mode = False
+        self._badminton_mode = False
+        self._laser_pounce_count = 0
+        self._laser_pounce_cooldown_until = 0.0
+        self._weather_effect = "clear"
+        self._fallback_umbrella_front: Optional[QPixmap] = None
+        self._fallback_umbrella_back: Optional[QPixmap] = None
+        self._fallback_umbrella_loaded = False
         self._ball_rally = 0
         self._ball_rest_handled = False
         self._last_dance_flip_ts = 0.0
@@ -140,6 +159,9 @@ class PetWindow(QWidget):
         self._last_throw_trail_ts = 0.0
         self._vel_x = 0.0
         self._vel_y = 0.0
+        self._bd_vx = 0.0
+        self._bd_hop_y = 0.0
+        self._bd_hop_vy = 0.0
         self._pos_fx = 0.0
         self._pos_fy = 0.0
         self._chase_moving = False
@@ -151,6 +173,35 @@ class PetWindow(QWidget):
         self._last_typing_emote_ts = 0.0
         self._poll_tick_idx = 0
         self._scale_hud_until = 0.0
+        self._cached_geo = None
+        self._cached_geo_ts = 0.0
+        self._cached_geo_pos = (-99999, -99999)
+        self._cached_idle_sec = 0.0
+        self._cached_idle_ts = 0.0
+        self._last_typing_input_tick = -1
+        self._last_hit_test_pos = QPointF(-99999.0, -99999.0)
+        self._last_hit_test_mood: Optional[PetMood] = None
+        self._last_interactive = False
+
+        self._shadow_stamp = QPixmap(128, 32)
+        self._shadow_stamp.fill(Qt.GlobalColor.transparent)
+        sp = QPainter(self._shadow_stamp)
+        sp.setRenderHint(QPainter.RenderHint.Antialiasing)
+        sp.translate(64.0, 16.0)
+        sp.scale(1.0, 0.25)
+        sgrad = QRadialGradient(0.0, 0.0, 62.0)
+        sgrad.setColorAt(0.0, QColor(34, 12, 26, 255))
+        sgrad.setColorAt(0.65, QColor(34, 12, 26, 115))
+        sgrad.setColorAt(1.0, QColor(34, 12, 26, 0))
+        sp.setPen(Qt.PenStyle.NoPen)
+        sp.setBrush(sgrad)
+        sp.drawEllipse(QPointF(0.0, 0.0), 62.0, 62.0)
+        sp.end()
+        self._shadow_src = QRectF(0.0, 0.0, 128.0, 32.0)
+        self._font_scale_hud = QFont("Microsoft YaHei UI", 9, QFont.Weight.Bold)
+        self._font_snap_hud = QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold)
+        self._font_pill_sm = QFont("Microsoft YaHei UI", 7, QFont.Weight.Bold)
+        self._font_pill_md = QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold)
 
         self._click_timer = QTimer(self)
         self._click_timer.setSingleShot(True)
@@ -186,6 +237,10 @@ class PetWindow(QWidget):
 
     def _apply_scale(self, scale: float) -> None:
         self._scale = max(0.50, min(2.00, float(scale)))
+        self._cached_geo_ts = 0.0
+        scr = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+        dpr = float(scr.devicePixelRatio()) if scr is not None else 1.0
+        self._rig.set_render_scale(self._scale, dpr)
         self._sprites.rebuild_cache(self._scale)
         cw = int(round(410 * self._scale))
         ch = int(round(470 * self._scale))
@@ -243,6 +298,86 @@ class PetWindow(QWidget):
 
     def set_butterfly_window(self, butterfly: Optional["DesktopButterflyWindow"]) -> None:
         self._butterfly = butterfly
+
+    def set_laser_window(self, laser: Optional["DesktopLaserWindow"]) -> None:
+        self._laser = laser
+
+    def set_badminton_session(self, session: Optional["DesktopBadmintonSession"]) -> None:
+        self._badminton = session
+
+    @property
+    def is_badminton_mode(self) -> bool:
+        return self._badminton_mode
+
+    def set_badminton_mode(self, enabled: bool) -> None:
+        enabled_b = bool(enabled)
+        if enabled_b == self._badminton_mode:
+            return
+        self._badminton_mode = enabled_b
+        self._chase_moving = False
+        self._bd_vx = 0.0
+        self._bd_hop_y = 0.0
+        self._bd_hop_vy = 0.0
+        if not enabled_b:
+            self._animator.set_badminton_mode(False)
+        else:
+            if self._toy_mode:
+                self.set_toy_mode(False)
+            if self._laser_mode:
+                self.set_laser_mode(False)
+            if self.is_dancing:
+                self.set_dance_mode(False)
+            self._perch_hwnd = None
+            self._animator.clear_special_states()
+            self._vfx.clear_blood_moon()
+            self._vfx.set_dance_mode(False)
+            self._animator.set_badminton_mode(True)
+            self._animator.set_mood(PetMood.HAPPY, hold_sec=3.5, force=True)
+        self.update()
+
+    @property
+    def is_laser_mode(self) -> bool:
+        return self._laser_mode
+
+    def set_weather_effect(self, effect: str) -> None:
+        clean = str(effect or "clear").strip().lower()
+        self._weather_effect = clean
+        self._animator.set_weather_effect(clean)
+        self._vfx.set_weather_effect(clean)
+        self.update()
+
+    def set_night_ambient(self, active: bool) -> None:
+        self._vfx.set_night_ambient(bool(active))
+
+    def spawn_festival_celebration(self, emote: str = "🎉") -> None:
+        sr = self._sprite_rect()
+        self._vfx.spawn_festival_burst(sr.center().x(), sr.center().y(), emote=emote)
+
+    def set_laser_mode(self, enabled: bool) -> None:
+        enabled_b = bool(enabled)
+        if enabled_b == self._laser_mode:
+            return
+        self._laser_mode = enabled_b
+        self._chase_moving = False
+        if not enabled_b:
+            self._animator.set_laser_tilt(0.0)
+            if self._laser is not None:
+                self._laser.stop()
+        else:
+            if self._toy_mode:
+                self.set_toy_mode(False)
+            if self.is_dancing:
+                self.set_dance_mode(False)
+            self._perch_hwnd = None
+            self._animator.clear_special_states()
+            self._vfx.clear_blood_moon()
+            self._vfx.set_dance_mode(False)
+            self._laser_pounce_count = 0
+            self._laser_pounce_cooldown_until = time.time() + 0.65
+            self._animator.set_mood(PetMood.HAPPY, hold_sec=4.0, force=True)
+            if self._laser is not None:
+                self._laser.start()
+        self.update()
 
     def set_toy_mode(self, enabled: bool) -> None:
         self._toy_mode = bool(enabled)
@@ -349,6 +484,24 @@ class PetWindow(QWidget):
     def set_perf_mode(self, mode: PerfMode) -> None:
         self._perf_mode = mode
         self._vfx.set_perf_mode(mode)
+        self._update_adaptive_interval()
+
+    def set_fullscreen_throttled(self, throttled: bool) -> None:
+        """Reduce idle render rate during fullscreen games/videos to keep overhead negligible."""
+        b = bool(throttled)
+        if b != self._fullscreen_throttled:
+            self._fullscreen_throttled = b
+            self._update_adaptive_interval()
+
+    def _get_cached_geo(self):
+        now = time.monotonic()
+        pos = (self.x(), self.y())
+        if self._cached_geo is None or pos != self._cached_geo_pos or (now - self._cached_geo_ts) >= 1.5:
+            screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+            self._cached_geo = screen.availableGeometry() if screen else None
+            self._cached_geo_pos = pos
+            self._cached_geo_ts = now
+        return self._cached_geo
 
     def set_patrol_enabled(self, enabled: bool) -> None:
         enabled_b = bool(enabled)
@@ -614,6 +767,10 @@ class PetWindow(QWidget):
         if not self._typing_react_enabled or self._drag_active or self._animator.locked_mood is not None:
             return
         try:
+            tick = get_last_input_tick()
+            if tick == self._last_typing_input_tick:
+                return
+            self._last_typing_input_tick = tick
             get_key = ctypes.windll.user32.GetAsyncKeyState
             hits = 0
             for vk in _KEY_SCAN_CODES:
@@ -633,7 +790,22 @@ class PetWindow(QWidget):
         if not self.isVisible():
             return
         self._poll_tick_idx += 1
-        if self._poll_tick_idx % 2 == 0:
+        if self._laser_mode or self._badminton_mode:
+            try:
+                if ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x0001:
+                    if self._laser_mode:
+                        self.set_laser_mode(False)
+                        if self._on_laser_stopped:
+                            self._on_laser_stopped()
+                    if self._badminton_mode:
+                        self.set_badminton_mode(False)
+                        if self._badminton is not None:
+                            self._badminton.stop()
+                        if self._on_badminton_stopped:
+                            self._on_badminton_stopped()
+            except Exception:
+                pass
+        if self._poll_tick_idx % 3 == 0:
             self._poll_typing_rhythm()
 
         gpos = QPointF(QCursor.pos())
@@ -650,13 +822,39 @@ class PetWindow(QWidget):
         if self._click_through_lock:
             self._hovered = False
             self._set_win32_click_through(True)
+            if self._cursor_timer.interval() != 110:
+                self._cursor_timer.setInterval(110)
+            return
+
+        if self._badminton_mode:
+            self._hovered = False
+            self._set_win32_click_through(True)
+            if self._cursor_timer.interval() != 50:
+                self._cursor_timer.setInterval(50)
             return
 
         local = QPointF(gpos.x() - self.x(), gpos.y() - self.y())
         inside_box = 0 <= local.x() <= self.width() and 0 <= local.y() <= self.height()
+        target_cursor_ms = 50 if (inside_box or self._drag_active or self._laser_mode) else 110
+        if self._cursor_timer.interval() != target_cursor_ms:
+            self._cursor_timer.setInterval(target_cursor_ms)
+
         zone = ""
         if inside_box:
-            interactive = self._is_interactive_at(local)
+            curr_mood = self._animator.mood
+            if self._drag_active:
+                interactive = True
+            elif (
+                local == self._last_hit_test_pos
+                and curr_mood == self._last_hit_test_mood
+                and not self._pill_rect().contains(local)
+            ):
+                interactive = self._last_interactive
+            else:
+                interactive = self._is_interactive_at(local)
+                self._last_hit_test_pos = local
+                self._last_hit_test_mood = curr_mood
+                self._last_interactive = interactive
             self._hovered = interactive
             self._set_win32_click_through(not interactive)
             if interactive and self._animator.is_edge_peeking and time.time() >= self._edge_peek_grace_until:
@@ -706,14 +904,20 @@ class PetWindow(QWidget):
             self._on_peek_return()
 
     def _update_adaptive_interval(self) -> None:
-        if self._drag_active or self._physics_active:
+        if self._drag_active or self._physics_active or self._laser_mode or self._badminton_mode:
             if self._render_timer.interval() != 16:
                 self._render_timer.setInterval(16)
             return
-        idle_sec = get_idle_seconds()
+        now_m = time.monotonic()
+        if (now_m - self._cached_idle_ts) >= 1.0:
+            self._cached_idle_sec = get_idle_seconds()
+            self._cached_idle_ts = now_m
+        idle_sec = self._cached_idle_sec
         active = (
             self._hovered
             or self._toy_mode
+            or self._laser_mode
+            or self._badminton_mode
             or (self._ball is not None and self._ball.isVisible())
             or self._animator.is_active_motion
             or self._vfx.has_burst
@@ -721,10 +925,12 @@ class PetWindow(QWidget):
         )
         if self._perf_mode == PerfMode.ULTRA:
             target_ms = 16
+        elif self._fullscreen_throttled and not active:
+            target_ms = 500
         elif self._perf_mode == PerfMode.ECO:
-            target_ms = 33 if active else (333 if idle_sec > 180 else 83)
+            target_ms = 33 if active else (333 if idle_sec > 90 else 100)
         else:
-            target_ms = 16 if active else (200 if idle_sec > 180 else 50)
+            target_ms = 16 if active else (250 if idle_sec > 120 else 66)
         if self._render_timer.interval() != target_ms:
             self._render_timer.setInterval(target_ms)
 
@@ -745,8 +951,7 @@ class PetWindow(QWidget):
 
         patrolling = False
         walk_speed = 1.0
-        screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
-        geo = screen.availableGeometry() if screen else None
+        geo = self._get_cached_geo()
 
         # Follow perched foreground window dynamically or gracefully dismount if minimized/closed
         if self._animator.is_perching and self._perch_hwnd is not None and not self._drag_active:
@@ -909,6 +1114,62 @@ class PetWindow(QWidget):
                 patrolling = self._chase_moving and not at_edge
                 walk_speed = 1.45
 
+        elif self._laser_mode and geo is not None and not self._drag_active:
+            self._look_flip_at = 0.0
+            if self._laser is not None and self._laser.isVisible():
+                lpos = self._laser.center_global()
+                lspeed = self._laser.cursor_speed()
+            else:
+                lpos = QPointF(QCursor.pos())
+                lspeed = 0.0
+            sr_l = self._sprite_rect()
+            cx_l = float(self.x()) + sr_l.center().x()
+            head_cy_l = float(self.y()) + sr_l.top() + sr_l.height() * 0.28
+            dx = lpos.x() - cx_l
+            dy_head = lpos.y() - head_cy_l
+            min_x, max_x = self._walk_bounds(geo)
+            old_x = self.x()
+            at_edge = (dx < 0 and old_x <= min_x + 1) or (dx > 0 and old_x >= max_x - 1)
+
+            if abs(dx) > 10.0:
+                self._facing_left = dx < 0
+
+            # Cute curious head-tilt locked onto the crimson laser dot
+            self._animator.set_laser_tilt(max(-13.0, min(13.0, dy_head * 0.045)))
+
+            if at_edge or abs(dx) < 34.0:
+                self._chase_moving = False
+            elif abs(dx) > 62.0:
+                self._chase_moving = True
+
+            nx_f = self._pos_fx
+            if self._chase_moving:
+                step_dir = 1.0 if dx > 0 else -1.0
+                nx_f = max(float(min_x), min(float(max_x), self._pos_fx + step_dir * min(abs(dx), dt * 290.0)))
+            floor_y = float(geo.bottom() - self.height() - 4)
+            dy_floor = floor_y - self._pos_fy
+            ny_f = self._pos_fy + (math.copysign(min(abs(dy_floor), dt * 420.0), dy_floor) if abs(dy_floor) > 1.0 else 0.0)
+            self._move_f(nx_f, ny_f)
+            self._emit_anchor()
+            patrolling = self._chase_moving and not at_edge
+            walk_speed = 1.80
+
+            now_l = time.time()
+            vert_ok = lpos.y() >= (self.y() + sr_l.top() - 80.0 * self._scale)
+            near_dot = abs(dx) <= max(62.0 * self._scale, 48.0) or (at_edge and abs(dx) <= 118.0 * self._scale)
+            if near_dot and vert_ok and lspeed < 170.0 and now_l >= self._laser_pounce_cooldown_until:
+                self._laser_pounce_cooldown_until = now_l + 2.2
+                self._laser_pounce_count += 1
+                self._vel_x = 0.0
+                self._vel_y = -325.0
+                self._physics_reason = "hop"
+                self._physics_active = True
+                self._animator.set_mood(PetMood.CHEER, hold_sec=1.6, force=True)
+                self._vfx.spawn_headpat_burst(sr_l.center().x(), sr_l.top() + 52.0 * self._scale)
+                self._vfx.spawn_emote("✨", sr_l.center().x() + 58.0 * self._scale, sr_l.top() + 54.0 * self._scale, life=1.4)
+                if self._on_laser_pounced:
+                    self._on_laser_pounced(self._laser_pounce_count)
+
         elif self._animator.is_dancing and not self._drag_active:
             self._look_flip_at = 0.0
             patrolling = False
@@ -999,10 +1260,139 @@ class PetWindow(QWidget):
                     if self._on_ball_juggled:
                         self._on_ball_juggled(self._ball_rally)
 
+        elif self._badminton_mode and self._badminton is not None and self._badminton.is_active and geo is not None and not self._drag_active:
+            self._look_flip_at = 0.0
+            if self._animator.is_perching:
+                self._perch_hwnd = None
+                self._animator.set_perching(False)
+            sr_bd = self._sprite_rect()
+            pet_cx = float(self.x()) + sr_bd.center().x()
+            pet_cy = float(self.y()) + sr_bd.center().y()
+            self._badminton.set_luna_pos(pet_cx, pet_cy)
+            pet_top = float(self.y()) + sr_bd.top() + 36.0 * self._scale
+            pet_bottom = float(self.y()) + sr_bd.bottom()
+            min_x, max_x = self._walk_bounds(geo)
+            luna_min_x = min(max_x, max(min_x, int(self._badminton.net_x + 48.0 * self._scale - sr_bd.center().x())))
+            home_wx = max(float(luna_min_x), min(float(max_x), self._badminton.luna_home_x() - sr_bd.center().x()))
+            if self._bd_hop_y < 0.0 or self._bd_hop_vy < 0.0:
+                self._bd_hop_vy += 1100.0 * dt
+                self._bd_hop_y += self._bd_hop_vy * dt
+                if self._bd_hop_y >= 0.0:
+                    self._bd_hop_y = 0.0
+                    self._bd_hop_vy = 0.0
+                    self._animator.land_impact()
+            base_floor_y = float(geo.bottom() - self.height() - 4)
+            floor_y = base_floor_y + self._bd_hop_y
+            dy_floor = floor_y - self._pos_fy
+            if self._bd_hop_y < 0.0:
+                ny_f = floor_y
+            else:
+                ny_f = self._pos_fy + (math.copysign(min(abs(dy_floor), dt * 420.0), dy_floor) if abs(dy_floor) > 1.0 else 0.0)
+
+            if self._badminton.needs_luna_serve():
+                self._facing_left = True
+                self._bd_vx = 0.0
+                self._animator.trigger_badminton_swing(smash=False, duration_sec=0.34)
+                self._badminton.serve_from_luna(pet_cx, pet_cy)
+                self._vfx.spawn_emote("✨", sr_bd.center().x() + 58.0 * self._scale, sr_bd.top() + 52.0 * self._scale, life=1.3)
+            elif self._badminton.state == "rally":
+                spos = self._badminton.shuttle_pos()
+                if abs(spos.x() - pet_cx) > 10.0:
+                    self._facing_left = spos.x() < pet_cx
+
+                accel = self._badminton.luna_accel() * dt
+                if self._badminton.last_hitter == "player":
+                    _, _, court_floor_y = self._badminton.court_bounds()
+                    going_out = self._badminton.is_shuttle_going_out(court_floor_y)
+                    if going_out:
+                        dx_h = home_wx - self._pos_fx
+                        desired_vx = 0.0 if abs(dx_h) < 18.0 else math.copysign(min(175.0, abs(dx_h) * 5.0), dx_h)
+                    elif self._badminton.can_luna_react():
+                        strike_y = float(geo.bottom()) - sr_bd.height() * 0.48
+                        pred_x = self._badminton.predict_landing_x(strike_y) + self._badminton.luna_aim_error()
+                        target_wx = max(float(luna_min_x), min(float(max_x), pred_x - sr_bd.center().x()))
+                        dx_w = target_wx - self._pos_fx
+                        if abs(dx_w) < 14.0:
+                            desired_vx = 0.0
+                        else:
+                            spd_cap = min(self._badminton.luna_speed(), max(90.0, abs(dx_w) * 7.5))
+                            desired_vx = math.copysign(spd_cap, dx_w)
+                    else:
+                        desired_vx = 0.0
+
+                    delta_v = desired_vx - self._bd_vx
+                    self._bd_vx = desired_vx if abs(delta_v) <= accel else (self._bd_vx + math.copysign(accel, delta_v))
+                    self._chase_moving = abs(self._bd_vx) > 35.0
+                    raw_nx = self._pos_fx + self._bd_vx * dt
+                    nx_f = max(float(luna_min_x), min(float(max_x), raw_nx))
+                    if (nx_f <= luna_min_x and self._bd_vx < 0.0) or (nx_f >= max_x and self._bd_vx > 0.0):
+                        self._bd_vx = 0.0
+                    self._move_f(nx_f, ny_f)
+                    self._emit_anchor()
+                    patrolling = self._chase_moving
+                    walk_speed = 1.62
+
+                    pet_cx = float(self.x()) + sr_bd.center().x()
+                    close_x = abs(spos.x() - pet_cx) <= max(82.0 * self._scale, 68.0)
+                    in_y = (pet_top - 44.0 * self._scale) <= spos.y() <= (pet_bottom + 14.0 * self._scale)
+                    on_luna_half = spos.x() >= (self._badminton.net_x + 12.0)
+                    if close_x and in_y and on_luna_half and not going_out and self._badminton.can_luna_hit():
+                        is_smash = (
+                            self._badminton.rally >= 3
+                            and spos.y() < (pet_top + 105.0 * self._scale)
+                            and random.random() < self._badminton.luna_smash_chance()
+                        )
+                        self._animator.trigger_badminton_swing(smash=is_smash, duration_sec=0.36)
+                        if spos.y() < (pet_top + 65.0 * self._scale) and self._bd_hop_y == 0.0:
+                            self._bd_hop_vy = -280.0
+                        if self._badminton.hit_by_luna(pet_cx, float(self.y()) + sr_bd.center().y(), smash=is_smash):
+                            self._vfx.spawn_headpat_burst(sr_bd.center().x(), sr_bd.top() + 48.0 * self._scale)
+                            self._vfx.spawn_emote(
+                                "⚡" if is_smash else "🏸",
+                                sr_bd.center().x() + 58.0 * self._scale,
+                                sr_bd.top() + 52.0 * self._scale,
+                                life=1.35,
+                            )
+                else:
+                    # Smoothly recover toward center of Luna's right half-court while watching left
+                    self._facing_left = True
+                    dx_h = home_wx - self._pos_fx
+                    desired_vx = 0.0 if abs(dx_h) < 18.0 else math.copysign(min(175.0, abs(dx_h) * 5.0), dx_h)
+                    delta_v = desired_vx - self._bd_vx
+                    self._bd_vx = desired_vx if abs(delta_v) <= accel else (self._bd_vx + math.copysign(accel, delta_v))
+                    self._chase_moving = abs(self._bd_vx) > 35.0
+                    nx_f = max(float(luna_min_x), min(float(max_x), self._pos_fx + self._bd_vx * dt))
+                    self._move_f(nx_f, ny_f)
+                    self._emit_anchor()
+                    patrolling = self._chase_moving
+                    walk_speed = 1.10
+            elif self._badminton.state in ("serve_pause", "player_serve"):
+                self._facing_left = True
+                accel = self._badminton.luna_accel() * dt
+                dx_h = home_wx - self._pos_fx
+                desired_vx = 0.0 if abs(dx_h) < 18.0 else math.copysign(min(175.0, abs(dx_h) * 5.0), dx_h)
+                delta_v = desired_vx - self._bd_vx
+                self._bd_vx = desired_vx if abs(delta_v) <= accel else (self._bd_vx + math.copysign(accel, delta_v))
+                self._chase_moving = abs(self._bd_vx) > 35.0
+                nx_f = max(float(luna_min_x), min(float(max_x), self._pos_fx + self._bd_vx * dt))
+                self._move_f(nx_f, ny_f)
+                self._emit_anchor()
+                patrolling = self._chase_moving
+                walk_speed = 1.12
+            else:
+                self._facing_left = True
+                self._chase_moving = False
+                self._bd_vx = 0.0
+                nx_f = max(float(luna_min_x), min(float(max_x), self._pos_fx))
+                self._move_f(nx_f, ny_f)
+                self._emit_anchor()
+
         elif (
             self._patrol_enabled
             and not self._drag_active
             and not self._hovered
+            and not self._laser_mode
+            and not self._badminton_mode
             and not self._audio.is_speaking
             and not self._animator.is_perching
             and not self._animator.is_edge_peeking
@@ -1082,6 +1472,8 @@ class PetWindow(QWidget):
             and not self._drag_active
             and not self._physics_active
             and not self._toy_mode
+            and not self._laser_mode
+            and not self._badminton_mode
             and not (self._ball is not None and self._ball.isVisible())
             and not self._animator.is_dancing
             and not self._animator.is_perching
@@ -1188,6 +1580,16 @@ class PetWindow(QWidget):
                 self._drag_moved = True
                 if self._toy_mode:
                     self.set_toy_mode(False)
+                if self._laser_mode:
+                    self.set_laser_mode(False)
+                    if self._on_laser_stopped:
+                        self._on_laser_stopped()
+                if self._badminton_mode:
+                    self.set_badminton_mode(False)
+                    if self._badminton is not None:
+                        self._badminton.stop()
+                    if self._on_badminton_stopped:
+                        self._on_badminton_stopped()
                 self._vfx.clear_action_fx()
                 self._vfx.clear_blood_moon()
                 self._vfx.clear_snack()
@@ -1363,12 +1765,43 @@ class PetWindow(QWidget):
         sr = self._sprite_rect()
         self._vfx.spawn_emote(symbol, sr.center().x() + 62.0 * self._scale, sr.top() + 62.0 * self._scale)
 
+    def keyPressEvent(self, event) -> None:  # type: ignore[override]
+        if event.key() == Qt.Key.Key_Escape:
+            handled = False
+            if self._laser_mode:
+                self.set_laser_mode(False)
+                if self._on_laser_stopped:
+                    self._on_laser_stopped()
+                handled = True
+            if self._badminton_mode:
+                self.set_badminton_mode(False)
+                if self._badminton is not None:
+                    self._badminton.stop()
+                if self._on_badminton_stopped:
+                    self._on_badminton_stopped()
+                handled = True
+            if handled:
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         disable_win11_dwm_frame(self)
+        self._last_frame_ts = time.perf_counter()
+        if not self._render_timer.isActive():
+            self._render_timer.start()
+        if not self._cursor_timer.isActive():
+            self._cursor_timer.start()
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        super().hideEvent(event)
+        self._render_timer.stop()
+        self._cursor_timer.stop()
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
+        self._cached_geo_ts = 0.0
         if self.width() != self._target_w or self.height() != self._target_h:
             enforce_fixed_widget_size(self, self._target_w, self._target_h)
             QTimer.singleShot(0, lambda: enforce_fixed_widget_size(self, self._target_w, self._target_h))
@@ -1397,23 +1830,15 @@ class PetWindow(QWidget):
         sr = self._sprite_rect()
         cx, cy = sr.center().x(), sr.center().y()
 
-        # Soft ground contact shadow beneath Luna's shoes
+        # Soft ground contact shadow beneath Luna's shoes (pre-baked radial stamp)
         if pose.shadow_alpha > 0.01 and pose.shadow_scale > 0.01:
             srx = 46.0 * self._scale * pose.shadow_scale
             sry = 9.0 * self._scale * pose.shadow_scale
             sx_c = sr.center().x() + pose.offset_x * 0.4
             sy_c = sr.bottom() - 15.0 * self._scale
             painter.save()
-            painter.translate(sx_c, sy_c)
-            painter.scale(1.0, sry / max(1.0, srx))
-            sgrad = QRadialGradient(0.0, 0.0, srx)
-            a_c = int(max(0, min(255, pose.shadow_alpha * 255)))
-            sgrad.setColorAt(0.0, QColor(34, 12, 26, a_c))
-            sgrad.setColorAt(0.65, QColor(34, 12, 26, int(a_c * 0.45)))
-            sgrad.setColorAt(1.0, QColor(34, 12, 26, 0))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(sgrad)
-            painter.drawEllipse(QPointF(0.0, 0.0), srx, srx)
+            painter.setOpacity(max(0.0, min(1.0, pose.shadow_alpha)))
+            painter.drawPixmap(QRectF(sx_c - srx, sy_c - sry, srx * 2.0, sry * 2.0), self._shadow_stamp, self._shadow_src)
             painter.restore()
 
         self._vfx.paint_back(painter, cx, cy, pose.aura_energy)
@@ -1433,6 +1858,7 @@ class PetWindow(QWidget):
                 facing_left=self._facing_left,
                 mouth_open=mouth_open,
                 blink_amount=blink,
+                weather_effect=self._weather_effect,
             )
         else:
             pivot_x = sr.center().x() + pose.offset_x
@@ -1443,6 +1869,40 @@ class PetWindow(QWidget):
             painter.rotate(pose.rotation_deg)
             painter.scale(-pose.scale_x if self._facing_left else pose.scale_x, pose.scale_y)
             draw_rect = QRectF(-sr.width() / 2.0, -sr.height(), sr.width(), sr.height())
+
+            show_fb_umb = self._weather_effect == "rain" and pose.curr_mood != PetMood.DRAG
+            if show_fb_umb and not self._fallback_umbrella_loaded:
+                self._fallback_umbrella_loaded = True
+                uf = RESOURCE_ROOT / "assets" / "accessories" / "gothic_umbrella_front.png"
+                ub = RESOURCE_ROOT / "assets" / "accessories" / "gothic_umbrella_back.png"
+                u_all = RESOURCE_ROOT / "assets" / "accessories" / "gothic_umbrella.png"
+                if uf.exists() and ub.exists():
+                    pf, pb = QPixmap(str(uf)), QPixmap(str(ub))
+                    if not pf.isNull() and not pb.isNull():
+                        self._fallback_umbrella_front = pf
+                        self._fallback_umbrella_back = pb
+                if self._fallback_umbrella_back is None and u_all.exists():
+                    pa = QPixmap(str(u_all))
+                    if not pa.isNull():
+                        self._fallback_umbrella_back = pa
+
+            def _paint_fb_umb(pm_u: Optional[QPixmap]) -> None:
+                if pm_u is None:
+                    return
+                th = sr.height() * 0.78
+                tw = th * (pm_u.width() / max(1.0, float(pm_u.height())))
+                painter.save()
+                painter.translate(sr.width() * 0.17, -sr.height() * 0.42)
+                painter.rotate(-14.5 + math.sin(pose.time_sec * 2.2) * 1.8)
+                painter.drawPixmap(
+                    QRectF(-tw * 0.50, -th * 0.87, tw, th),
+                    pm_u,
+                    QRectF(0.0, 0.0, float(pm_u.width()), float(pm_u.height())),
+                )
+                painter.restore()
+
+            if show_fb_umb:
+                _paint_fb_umb(self._fallback_umbrella_back)
 
             curr_pm = self._sprites.pixmap(pose.curr_mood)
             if pose.curr_mood == PetMood.IDLE and mouth_open and blink < 0.65:
@@ -1477,6 +1937,9 @@ class PetWindow(QWidget):
             paint_head_accessories(painter, self._accessories, head_top_y=-sr.height() * 0.81, head_w=sr.width(), t=pose.time_sec)
             painter.restore()
 
+            if show_fb_umb:
+                _paint_fb_umb(self._fallback_umbrella_front)
+
             painter.restore()
 
         self._vfx.paint_front(painter)
@@ -1487,7 +1950,7 @@ class PetWindow(QWidget):
             painter.setBrush(BG_DARK_TOP)
             painter.setPen(QPen(ACCENT_GOLD, 1.3))
             painter.drawRoundedRect(badge, 10.0, 10.0)
-            painter.setFont(QFont("Microsoft YaHei UI", 9, QFont.Weight.Bold))
+            painter.setFont(self._font_scale_hud)
             painter.setPen(ACCENT_GOLD)
             painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, f"🔍 {int(round(self._scale * 100))}%")
             painter.restore()
@@ -1503,7 +1966,7 @@ class PetWindow(QWidget):
             painter.setBrush(BG_DARK_TOP)
             painter.setPen(QPen(ACCENT_GOLD, 1.0))
             painter.drawRoundedRect(tag, 8.0, 8.0)
-            painter.setFont(QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold))
+            painter.setFont(self._font_snap_hud)
             painter.setPen(ACCENT_GOLD)
             painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, "🪟 松手坐上窗口")
             painter.restore()
@@ -1516,7 +1979,7 @@ class PetWindow(QWidget):
             painter.setPen(QPen(ACCENT_CRIMSON, 1.1))
             painter.drawRoundedRect(pill, 12.0, 12.0)
 
-            painter.setFont(QFont("Microsoft YaHei UI", 7 if self._scale < 0.72 else 8, QFont.Weight.Bold))
+            painter.setFont(self._font_pill_sm if self._scale < 0.72 else self._font_pill_md)
             if self._focus.active:
                 m, s = divmod(self._focus.remaining_sec, 60)
                 label = f"⏱ {m:02d}:{s:02d} · Lv.{self._bond_level}" if self._scale < 0.72 else f"⏱ {m:02d}:{s:02d} · Lv.{self._bond_level} {self._bond_title}"

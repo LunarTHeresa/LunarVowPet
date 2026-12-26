@@ -7,8 +7,8 @@ import pathlib
 import random
 from typing import Callable, List, Optional, Sequence
 
-from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, QUrl
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -28,12 +28,15 @@ from PyQt6.QtWidgets import (
 
 from core.models import AccessoryId, AppConfig, BondState, FocusState, PerfMode, PetMood, VoiceLine
 from core.paths import RESOURCE_ROOT
+from core.version import APP_VERSION
+from services.ambient_service import normalize_birthday
 from services.persona_brain import (
     PROVIDER_PRESETS,
     infer_default_model,
     is_local_endpoint,
     match_provider_preset,
 )
+from services.update_service import UpdateInfo
 from ui.theme import ACCENT_GOLD, ACCENT_ROSE, GOTHIC_QSS, disable_win11_dwm_frame, enforce_fixed_widget_size, paint_gothic_card
 
 
@@ -141,6 +144,12 @@ class CompanionDrawer(QWidget):
         on_daily_checkin: Optional[Callable[[], None]] = None,
         on_fetch_models: Optional[Callable[[str, str], None]] = None,
         on_open_persona: Optional[Callable[[], None]] = None,
+        on_check_update: Optional[Callable[[], None]] = None,
+        on_refresh_weather: Optional[Callable[[str], None]] = None,
+        on_trigger_festival_preview: Optional[Callable[[], None]] = None,
+        on_set_weather_mode: Optional[Callable[[str], None]] = None,
+        on_patch_env_config: Optional[Callable[[dict], None]] = None,
+        on_set_badminton_difficulty: Optional[Callable[[str], None]] = None,
     ) -> None:
         super().__init__(None)
         self._on_send_chat = on_send_chat
@@ -168,6 +177,14 @@ class CompanionDrawer(QWidget):
         self._on_daily_checkin = on_daily_checkin
         self._on_fetch_models = on_fetch_models
         self._on_open_persona = on_open_persona
+        self._on_check_update = on_check_update
+        self._on_refresh_weather = on_refresh_weather
+        self._on_trigger_festival_preview = on_trigger_festival_preview
+        self._on_set_weather_mode = on_set_weather_mode
+        self._on_patch_env_config = on_patch_env_config
+        self._on_set_badminton_difficulty = on_set_badminton_difficulty
+        self._last_enabled_weather_mode = "auto"
+        self._latest_release_url = ""
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -177,8 +194,8 @@ class CompanionDrawer(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setStyleSheet(GOTHIC_QSS)
-        self._target_w = 446
-        self._target_h = 592
+        self._target_w = 482
+        self._target_h = 602
         self.setFixedSize(self._target_w, self._target_h)
 
         self._drag_offset: Optional[QPointF] = None
@@ -186,6 +203,7 @@ class CompanionDrawer(QWidget):
         self._acc_buttons: dict[str, QPushButton] = {}
         self._mood_buttons: dict[str, QPushButton] = {}
         self._action_buttons: dict[str, tuple[QPushButton, str]] = {}
+        self._bd_diff_buttons: dict[str, QPushButton] = {}
         self._size_buttons: dict[int, QPushButton] = {}
         self._focus_preset_buttons: dict[int, QPushButton] = {}
         self._filter_buttons: dict[str, QPushButton] = {}
@@ -254,13 +272,14 @@ class CompanionDrawer(QWidget):
         hdr.addWidget(btn_close)
         root.addLayout(hdr)
 
-        # 5 Sleek Tabs
+        # 6 Sleek Tabs (simple interactions vs rich games cleanly separated)
         tabs = QHBoxLayout()
-        tabs.setSpacing(5)
+        tabs.setSpacing(4)
         for idx, (key, label) in enumerate(
             [
                 ("chat", "💬 对话"),
                 ("cute", "🎀 互动"),
+                ("games", "🎮 游乐"),
                 ("focus", "⏱ 专注"),
                 ("gallery", "🎵 语音"),
                 ("settings", "⚙ 调律"),
@@ -268,7 +287,7 @@ class CompanionDrawer(QWidget):
         ):
             btn = QPushButton(label)
             btn.setObjectName("GhostBtn")
-            btn.setStyleSheet("padding: 5px 6px; font-size: 12px;")
+            btn.setStyleSheet("padding: 5px 4px; font-size: 11px;")
             btn.clicked.connect(lambda _chk, k=key, i=idx: self.switch_tab(k))
             tabs.addWidget(btn)
             self._tab_buttons[key] = btn
@@ -277,6 +296,7 @@ class CompanionDrawer(QWidget):
         self._stack = QStackedWidget()
         self._stack.addWidget(self._build_chat_tab())
         self._stack.addWidget(self._build_cute_tab())
+        self._stack.addWidget(self._build_games_tab())
         self._stack.addWidget(self._build_focus_tab())
         self._stack.addWidget(self._build_gallery_tab())
         self._stack.addWidget(self._build_settings_tab())
@@ -478,6 +498,8 @@ class CompanionDrawer(QWidget):
             ("🪟 坐窗口标题栏", "perch"),
             ("👀 屏边暗中观察", "edge_peek"),
             ("🦋 追逐蝴蝶光点", "toy"),
+            ("🔴 激光笔逗月下", "laser"),
+            ("☔ 雨天撑伞", "toggle_rain"),
             ("🔄 水平镜像转身", "mirror"),
             ("🐾 蹦跳散步", "toggle_patrol"),
             ("🩸 血月狂宴", "blood_moon"),
@@ -543,12 +565,24 @@ class CompanionDrawer(QWidget):
         outer_lay.addWidget(scroll, 1)
         return outer
 
-    def sync_mode_states(self, patrol: bool, dance: bool, ball: bool, toy: bool) -> None:
+    def sync_mode_states(
+        self,
+        patrol: bool,
+        dance: bool,
+        ball: bool,
+        toy: bool,
+        laser: bool = False,
+        rain: bool = False,
+        badminton: bool = False,
+    ) -> None:
         flags = {
             "toggle_patrol": patrol,
             "dance": dance,
             "ball": ball,
             "toy": toy,
+            "laser": laser,
+            "toggle_rain": rain,
+            "badminton": badminton,
         }
         for key, active in flags.items():
             entry = self._action_buttons.get(key)
@@ -606,6 +640,120 @@ class CompanionDrawer(QWidget):
         self.set_mood_lock(self._mood_locked)
         if self._on_toggle_mood_lock:
             self._on_toggle_mood_lock(self._mood_locked)
+
+    def _build_games_tab(self) -> QWidget:
+        """Dedicated Game Center tab keeping gameplay-rich modes separate from simple pet interactions."""
+        outer = QWidget()
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+        lay.setSpacing(10)
+
+        # Card 1: Desktop Badminton (HOMU vs Luna)
+        bd_card = QFrame()
+        bd_card.setStyleSheet(
+            "QFrame { background: rgba(58, 18, 42, 200); border: 1px solid rgba(245, 206, 138, 145); border-radius: 12px; }"
+        )
+        bd_lay = QVBoxLayout(bd_card)
+        bd_lay.setContentsMargins(12, 10, 12, 10)
+        bd_lay.setSpacing(7)
+
+        bd_title = QLabel("🏸 桌面羽毛球 · 吼姆 vs 月下")
+        bd_title.setStyleSheet("border: none; background: transparent; color: #FFE0A6; font-size: 13px; font-weight: 700;")
+        bd_lay.addWidget(bd_title)
+
+        bd_sub = QLabel("真实步法限制 + 四向控球 + 蓄力跳杀（抢7胜制，6:6 平分加赛，含出界/触网判罚）")
+        bd_sub.setWordWrap(True)
+        bd_sub.setStyleSheet("border: none; background: transparent; color: #EAD0DC; font-size: 11px;")
+        bd_lay.addWidget(bd_sub)
+
+        self._game_bd_stats_lbl = QLabel("战绩 0 胜 0 负 · 最高连拍 0 拍")
+        self._game_bd_stats_lbl.setStyleSheet("border: none; background: transparent; color: #FFD580; font-size: 11px; font-weight: 700;")
+        bd_lay.addWidget(self._game_bd_stats_lbl)
+
+        diff_row = QHBoxLayout()
+        diff_row.setSpacing(5)
+        diff_lbl = QLabel("对手强度：")
+        diff_lbl.setStyleSheet("border: none; background: transparent; color: #F4C8D8; font-size: 11px;")
+        diff_row.addWidget(diff_lbl)
+        for dkey, dlabel in (("casual", "休闲"), ("normal", "标准"), ("blood_moon", "血月")):
+            db = QPushButton(dlabel)
+            db.setObjectName("GhostBtn")
+            db.clicked.connect(lambda _chk=False, dk=dkey: self._click_bd_difficulty(dk))
+            diff_row.addWidget(db, 1)
+            self._bd_diff_buttons[dkey] = db
+        bd_lay.addLayout(diff_row)
+
+        keys_box = QLabel(
+            "• 移动：A / D（或 ← / →）跑动，W / ↑ 跳跃，Shift / L 冲刺\n"
+            "• 击球：长按 空格 / J / 左键 蓄力挥拍（越满球速越快），K / 右键 网前轻吊\n"
+            "• 控球路：挥拍配合 A 深场高远 · D 平抽 · S / 空中 起跳暴扣\n"
+            "• 快捷：Tab 切换控屏，R 重开一局，Esc 退出对战"
+        )
+        keys_box.setWordWrap(True)
+        keys_box.setStyleSheet(
+            "background: rgba(28, 12, 24, 175); border: 1px solid rgba(255, 220, 232, 42); "
+            "border-radius: 8px; padding: 7px 9px; color: #F8E4EC; font-size: 10.5px;"
+        )
+        bd_lay.addWidget(keys_box)
+
+        bd_btn = QPushButton("🏸 开始 / 结束羽毛球对战")
+        bd_btn.setObjectName("GhostBtn")
+        bd_btn.setStyleSheet("text-align: center; padding: 8px 12px; font-size: 12px; font-weight: 700;")
+        bd_btn.clicked.connect(lambda _chk=False: self._on_cute_action("badminton"))
+        self._action_buttons["badminton"] = (bd_btn, "🏸 开始 / 结束羽毛球对战")
+        bd_lay.addWidget(bd_btn)
+        lay.addWidget(bd_card)
+
+        # Card 2: Desktop Mini-Games (RPS & Quick Q&A)
+        mg_card = QFrame()
+        mg_card.setStyleSheet(
+            "QFrame { background: rgba(58, 18, 42, 200); border: 1px solid rgba(245, 206, 138, 130); border-radius: 12px; }"
+        )
+        mg_lay = QVBoxLayout(mg_card)
+        mg_lay.setContentsMargins(12, 10, 12, 10)
+        mg_lay.setSpacing(7)
+
+        mg_title = QLabel("✊ 猜拳 & ❓ 快问快答")
+        mg_title.setStyleSheet("border: none; background: transparent; color: #FFE0A6; font-size: 13px; font-weight: 700;")
+        mg_lay.addWidget(mg_title)
+
+        mg_sub = QLabel("和月下玩石头剪刀布或崩坏3 / 月下誓约快问快答，互动赢好感度与心情加成。")
+        mg_sub.setWordWrap(True)
+        mg_sub.setStyleSheet("border: none; background: transparent; color: #EAD0DC; font-size: 11px;")
+        mg_lay.addWidget(mg_sub)
+
+        self._game_mg_stats_lbl = QLabel("猜拳 0 胜 0 负 · 问答正确 0 / 0")
+        self._game_mg_stats_lbl.setStyleSheet("border: none; background: transparent; color: #FFB8CC; font-size: 11px; font-weight: 700;")
+        mg_lay.addWidget(self._game_mg_stats_lbl)
+
+        mg_btn = QPushButton("🎮 打开猜拳 / 快问快答")
+        mg_btn.setStyleSheet("padding: 8px 12px; font-size: 12px; font-weight: 700;")
+        mg_btn.clicked.connect(lambda _chk=False: self._on_cute_action("minigame"))
+        mg_lay.addWidget(mg_btn)
+        lay.addWidget(mg_card)
+
+        self.sync_badminton_difficulty("normal")
+        lay.addStretch(1)
+        scroll = self._make_transparent_scroll(page)
+        outer_lay.addWidget(scroll, 1)
+        return outer
+
+    def _click_bd_difficulty(self, diff: str) -> None:
+        self.sync_badminton_difficulty(diff)
+        if self._on_set_badminton_difficulty:
+            self._on_set_badminton_difficulty(diff)
+
+    def sync_badminton_difficulty(self, diff: str) -> None:
+        clean = str(diff or "normal")
+        for key, btn in self._bd_diff_buttons.items():
+            if key == clean:
+                btn.setStyleSheet("background-color: rgba(212, 34, 78, 230); border: 1px solid #FFE0A6; padding: 4px 6px; font-size: 11px; font-weight: 700;")
+            else:
+                btn.setStyleSheet("padding: 4px 6px; font-size: 11px;")
 
     def set_mood_lock(self, locked: bool) -> None:
         self._mood_locked = bool(locked)
@@ -1057,8 +1205,16 @@ class CompanionDrawer(QWidget):
             f"好感 {state.affection_xp} XP · 摸头 {state.total_pats} · 投喂 {state.total_feeds} · 对话 {state.total_chats}"
         )
         self._streak_lbl.setText(
-            f"🔥 连签 {state.checkin_streak} 天 · 红球最高 {state.ball_best_rally} 连击 · 占卜 {state.total_fortunes} 次"
+            f"🔥 连签 {state.checkin_streak} · 红球 {state.ball_best_rally} · 羽球 {state.badminton_best_rally} · 占卜 {state.total_fortunes}"
         )
+        if hasattr(self, "_game_bd_stats_lbl"):
+            self._game_bd_stats_lbl.setText(
+                f"战绩 {state.badminton_wins} 胜 {state.badminton_losses} 负 · 最高连拍 {state.badminton_best_rally} 拍"
+            )
+        if hasattr(self, "_game_mg_stats_lbl"):
+            self._game_mg_stats_lbl.setText(
+                f"猜拳 {state.rps_wins} 胜 {state.rps_losses} 负 · 问答正确 {state.quiz_correct} / {state.quiz_total}"
+            )
         today_str = datetime.date.today().isoformat()
         checked_today = state.last_checkin_date == today_str
         self._checkin_btn.setText("✅ 今日已签" if checked_today else "📅 今日签到")
@@ -1244,6 +1400,119 @@ class CompanionDrawer(QWidget):
         self._api_test_status.setStyleSheet("color: #EAD0DC; font-size: 11px;")
         lay.addWidget(self._api_test_status)
 
+        # Weather, Day/Night & Festival/Birthday card
+        env_card = QFrame()
+        env_card.setStyleSheet(
+            "QFrame { background: rgba(54, 18, 40, 190); border: 1px solid rgba(245, 206, 138, 120); border-radius: 11px; }"
+        )
+        el = QVBoxLayout(env_card)
+        el.setContentsMargins(10, 8, 10, 8)
+        el.setSpacing(6)
+
+        env_hdr = QLabel("🌦️ 昼夜、天气与节日联动")
+        env_hdr.setStyleSheet("border: none; background: transparent; color: #FFE0A6; font-weight: 700; font-size: 12px;")
+        el.addWidget(env_hdr)
+
+        self._chk_weather_enabled = QCheckBox("开启天气与撑伞特效联动（点击即刻生效）")
+        self._chk_weather_enabled.setStyleSheet("background: transparent;")
+        self._chk_weather_enabled.toggled.connect(self._on_weather_master_toggled)
+        el.addWidget(self._chk_weather_enabled)
+
+        self._weather_combo = QComboBox()
+        self._weather_combo.addItem("自动获取实时天气（推荐）", "auto")
+        self._weather_combo.addItem("☀️ 晴朗（默认微风花瓣）", "clear")
+        self._weather_combo.addItem("🌧 下雨（撑哥特小伞 + 雨丝）", "rain")
+        self._weather_combo.addItem("❄️ 下雪（飘微雪 + 轻颤）", "snow")
+        self._weather_combo.addItem("🚫 关闭天气特效", "off")
+        self._weather_combo.currentIndexChanged.connect(self._on_weather_combo_changed)
+        el.addWidget(self._weather_combo)
+
+        city_row = QHBoxLayout()
+        city_row.setSpacing(6)
+        self._weather_city = QLineEdit()
+        self._weather_city.setPlaceholderText("城市名（留空自动定位，如 北京 / Tokyo）")
+        city_row.addWidget(self._weather_city, 1)
+
+        self._refresh_weather_btn = QPushButton("🔄 刷新")
+        self._refresh_weather_btn.setObjectName("GhostBtn")
+        self._refresh_weather_btn.setStyleSheet("padding: 5px 9px; font-size: 11px;")
+        self._refresh_weather_btn.clicked.connect(
+            lambda: self._on_refresh_weather and self._on_refresh_weather(self._weather_city.text().strip())
+        )
+        city_row.addWidget(self._refresh_weather_btn)
+        el.addLayout(city_row)
+
+        self._weather_status_lbl = QLabel("天气状态：等待刷新…")
+        self._weather_status_lbl.setWordWrap(True)
+        self._weather_status_lbl.setStyleSheet("border: none; background: transparent; color: #EAD0DC; font-size: 11px;")
+        el.addWidget(self._weather_status_lbl)
+
+        bday_row = QHBoxLayout()
+        bday_row.setSpacing(6)
+        self._birthday_input = QLineEdit()
+        self._birthday_input.setPlaceholderText("你的生日 MM-DD（如 05-20）")
+        self._birthday_input.editingFinished.connect(self._on_birthday_finished)
+        bday_row.addWidget(self._birthday_input, 1)
+
+        fest_btn = QPushButton("🎉 节日预览")
+        fest_btn.setObjectName("GhostBtn")
+        fest_btn.setStyleSheet("padding: 5px 9px; font-size: 11px;")
+        fest_btn.clicked.connect(lambda: self._on_trigger_festival_preview and self._on_trigger_festival_preview())
+        bday_row.addWidget(fest_btn)
+        el.addLayout(bday_row)
+
+        self._chk_late_night = QCheckBox("深夜 (00:00–05:00) 自动微倦陪伴并轻声催睡")
+        self._chk_late_night.setStyleSheet("background: transparent;")
+        self._chk_late_night.toggled.connect(
+            lambda chk: self._on_patch_env_config and self._on_patch_env_config({"late_night_sleepy_enabled": bool(chk)})
+        )
+        el.addWidget(self._chk_late_night)
+        lay.addWidget(env_card)
+
+        # GitHub Releases One-Click Update Checker card
+        upd_card = QFrame()
+        upd_card.setStyleSheet(
+            "QFrame { background: rgba(54, 18, 40, 190); border: 1px solid rgba(245, 206, 138, 120); border-radius: 11px; }"
+        )
+        ul = QVBoxLayout(upd_card)
+        ul.setContentsMargins(10, 8, 10, 8)
+        ul.setSpacing(6)
+
+        upd_top = QHBoxLayout()
+        upd_top.setSpacing(6)
+        ver_lbl = QLabel(f"🔄 版本与更新 · {APP_VERSION}")
+        ver_lbl.setStyleSheet("border: none; background: transparent; color: #FFE0A6; font-weight: 700; font-size: 12px;")
+        upd_top.addWidget(ver_lbl, 1)
+        ul.addLayout(upd_top)
+
+        self._chk_auto_update = QCheckBox("启动时静默检查 GitHub Releases 新版本")
+        self._chk_auto_update.setStyleSheet("background: transparent;")
+        self._chk_auto_update.toggled.connect(
+            lambda chk: self._on_patch_env_config and self._on_patch_env_config({"auto_check_updates": bool(chk)})
+        )
+        ul.addWidget(self._chk_auto_update)
+
+        upd_btns = QHBoxLayout()
+        upd_btns.setSpacing(6)
+        self._check_update_btn = QPushButton("🔄 一键检查更新")
+        self._check_update_btn.setObjectName("GhostBtn")
+        self._check_update_btn.setStyleSheet("padding: 6px 10px; font-size: 11px;")
+        self._check_update_btn.clicked.connect(self._emit_check_update)
+        upd_btns.addWidget(self._check_update_btn, 1)
+
+        self._open_release_btn = QPushButton("⬇ 下载新版")
+        self._open_release_btn.setStyleSheet("padding: 6px 10px; font-size: 11px;")
+        self._open_release_btn.clicked.connect(self._open_release_page)
+        self._open_release_btn.hide()
+        upd_btns.addWidget(self._open_release_btn)
+        ul.addLayout(upd_btns)
+
+        self._update_status_lbl = QLabel(f"当前运行 {APP_VERSION}，点击即可比对 GitHub 最新版本")
+        self._update_status_lbl.setWordWrap(True)
+        self._update_status_lbl.setStyleSheet("border: none; background: transparent; color: #EAD0DC; font-size: 11px;")
+        ul.addWidget(self._update_status_lbl)
+        lay.addWidget(upd_card)
+
         hotkey_hint = QLabel("快捷键：Ctrl+Alt+L 显隐月下 · Ctrl+Alt+G 穿透锁定 · 滚轮缩放")
         hotkey_hint.setStyleSheet("color: #CAA8BA; font-size: 11px;")
         lay.addWidget(hotkey_hint)
@@ -1257,6 +1526,84 @@ class CompanionDrawer(QWidget):
         if hasattr(self, "_persona_btn"):
             tag = "已自定义人设" if is_custom else "默认月下人设"
             self._persona_btn.setText(f"✎ 编辑角色设定（当前：{tag}）")
+
+    def set_weather_status(self, text: str, ok: bool = True) -> None:
+        if hasattr(self, "_weather_status_lbl"):
+            color = "#9CF2C4" if ok else "#FF96A8"
+            self._weather_status_lbl.setStyleSheet(f"border: none; background: transparent; color: {color}; font-size: 11px;")
+            self._weather_status_lbl.setText(text)
+
+    def _on_weather_master_toggled(self, checked: bool) -> None:
+        target = (self._last_enabled_weather_mode or "auto") if checked else "off"
+        if target == "off" and checked:
+            target = "auto"
+        self._weather_combo.blockSignals(True)
+        for idx in range(self._weather_combo.count()):
+            if self._weather_combo.itemData(idx) == target:
+                self._weather_combo.setCurrentIndex(idx)
+                break
+        self._weather_combo.blockSignals(False)
+        if self._on_set_weather_mode:
+            self._on_set_weather_mode(target)
+
+    def _on_weather_combo_changed(self) -> None:
+        mode = str(self._weather_combo.currentData() or "auto")
+        if mode != "off":
+            self._last_enabled_weather_mode = mode
+        self._chk_weather_enabled.blockSignals(True)
+        self._chk_weather_enabled.setChecked(mode != "off")
+        self._chk_weather_enabled.blockSignals(False)
+        if self._on_set_weather_mode:
+            self._on_set_weather_mode(mode)
+
+    def _on_birthday_finished(self) -> None:
+        raw_bday = self._birthday_input.text().strip()
+        norm_bday = normalize_birthday(raw_bday)
+        if raw_bday and not norm_bday:
+            self.set_weather_status("生日格式请写如 05-20（月-日），未保存无效输入。", ok=False)
+            return
+        if norm_bday != raw_bday:
+            self._birthday_input.setText(norm_bday)
+        if self._on_patch_env_config:
+            self._on_patch_env_config({"user_birthday": norm_bday})
+            if norm_bday:
+                self.set_weather_status(f"已保存生日 ({norm_bday})，生日当天会自动触发惊喜~", ok=True)
+
+    def _emit_check_update(self) -> None:
+        self.set_update_checking()
+        if self._on_check_update:
+            self._on_check_update()
+
+    def set_update_checking(self) -> None:
+        self._check_update_btn.setEnabled(False)
+        self._check_update_btn.setText("⏳ 检查中...")
+        self._update_status_lbl.setStyleSheet("border: none; background: transparent; color: #FFE0A6; font-size: 11px;")
+        self._update_status_lbl.setText("⏳ 正在查询 GitHub Releases 最新版本...")
+
+    def set_update_result(self, info: UpdateInfo) -> None:
+        self._check_update_btn.setEnabled(True)
+        self._check_update_btn.setText("🔄 一键检查更新")
+        if not info.ok:
+            self._open_release_btn.hide()
+            self._update_status_lbl.setStyleSheet("border: none; background: transparent; color: #FF96A8; font-size: 11px;")
+            self._update_status_lbl.setText(info.error or "检查更新失败")
+            return
+        if info.has_update:
+            self._latest_release_url = info.release_url
+            self._open_release_btn.show()
+            notes = f"\n更新说明：{info.release_notes}" if info.release_notes else ""
+            self._update_status_lbl.setStyleSheet("border: none; background: transparent; color: #FFE0A6; font-size: 11px; font-weight: 700;")
+            self._update_status_lbl.setText(
+                f"✨ 发现新版本 {info.latest_version}（当前 {info.current_version}）！{notes}"
+            )
+        else:
+            self._open_release_btn.hide()
+            self._update_status_lbl.setStyleSheet("border: none; background: transparent; color: #9CF2C4; font-size: 11px;")
+            self._update_status_lbl.setText(f"✅ 已是最新版本 ({info.latest_version})")
+
+    def _open_release_page(self) -> None:
+        url = self._latest_release_url or "https://github.com/LunarTHeresa/LunarVowPet/releases/latest"
+        QDesktopServices.openUrl(QUrl(url))
 
     def set_autostart_state(self, enabled: bool) -> None:
         self._chk_autostart.setChecked(bool(enabled))
@@ -1455,6 +1802,30 @@ class CompanionDrawer(QWidget):
         self._last_loaded_api = new_api
         self.set_persona_status(bool((getattr(cfg, "custom_system_prompt", "") or "").strip()))
 
+        w_mode = str(getattr(cfg, "weather_mode", "auto") or "auto").strip().lower()
+        if w_mode != "off":
+            self._last_enabled_weather_mode = w_mode
+        self._chk_weather_enabled.blockSignals(True)
+        self._chk_weather_enabled.setChecked(w_mode != "off")
+        self._chk_weather_enabled.blockSignals(False)
+
+        self._weather_combo.blockSignals(True)
+        for idx in range(self._weather_combo.count()):
+            if self._weather_combo.itemData(idx) == w_mode:
+                self._weather_combo.setCurrentIndex(idx)
+                break
+        self._weather_combo.blockSignals(False)
+        if not self._weather_city.hasFocus():
+            self._weather_city.setText(getattr(cfg, "weather_city", "") or "")
+        if not self._birthday_input.hasFocus():
+            self._birthday_input.setText(getattr(cfg, "user_birthday", "") or "")
+        self._chk_late_night.blockSignals(True)
+        self._chk_late_night.setChecked(bool(getattr(cfg, "late_night_sleepy_enabled", True)))
+        self._chk_late_night.blockSignals(False)
+        self._chk_auto_update.blockSignals(True)
+        self._chk_auto_update.setChecked(bool(getattr(cfg, "auto_check_updates", True)))
+        self._chk_auto_update.blockSignals(False)
+
     def update_metrics(self, rss_mb: float, cpu_pct: float, fps: int, gpu_active: bool) -> None:
         vram_note = "按需克隆中" if gpu_active else "0 MB"
         self._perf_hud.setText(f"资源占用：内存 {rss_mb:.1f} MB · CPU {cpu_pct:.1f}% · {fps} FPS · 显存 {vram_note}")
@@ -1484,6 +1855,13 @@ class CompanionDrawer(QWidget):
             raw_model = infer_default_model(raw_url, raw_model)
             if raw_model:
                 self._api_model.setEditText(raw_model)
+        raw_bday = self._birthday_input.text().strip()
+        norm_bday = normalize_birthday(raw_bday)
+        if raw_bday and not norm_bday:
+            self.set_weather_status("生日格式请写如 05-20（月-日），已暂忽略无效输入。", ok=False)
+        elif norm_bday != raw_bday:
+            self._birthday_input.setText(norm_bday)
+
         self._on_save_config(
             {
                 "scale": round(self._scale_slider.value() / 100.0, 2),
@@ -1501,6 +1879,11 @@ class CompanionDrawer(QWidget):
                 "voice_cooldown_sec": int(60 if cd_val is None else cd_val),
                 "perf_mode": self._perf_combo.currentData(),
                 "tts_mode": self._tts_combo.currentData(),
+                "weather_mode": str(self._weather_combo.currentData() or "auto"),
+                "weather_city": self._weather_city.text().strip(),
+                "user_birthday": norm_bday,
+                "late_night_sleepy_enabled": self._chk_late_night.isChecked(),
+                "auto_check_updates": self._chk_auto_update.isChecked(),
                 "api_base_url": raw_url,
                 "api_key": raw_key,
                 "model": raw_model,
@@ -1515,13 +1898,13 @@ class CompanionDrawer(QWidget):
             self.set_api_test_result(True, "✦ 已保存配置（当前为纯本地离线模式）")
 
     def switch_tab(self, key: str) -> None:
-        order = {"chat": 0, "cute": 1, "focus": 2, "gallery": 3, "settings": 4}
+        order = {"chat": 0, "cute": 1, "games": 2, "focus": 3, "gallery": 4, "settings": 5}
         self._stack.setCurrentIndex(order.get(key, 0))
         for k, btn in self._tab_buttons.items():
             if k == key:
-                btn.setStyleSheet("background-color: rgba(212, 34, 78, 230); border: 1px solid #FFE0A6; padding: 5px 6px; font-size: 12px; font-weight: 700;")
+                btn.setStyleSheet("background-color: rgba(212, 34, 78, 230); border: 1px solid #FFE0A6; padding: 5px 4px; font-size: 11px; font-weight: 700;")
             else:
-                btn.setStyleSheet("padding: 5px 6px; font-size: 12px;")
+                btn.setStyleSheet("padding: 5px 4px; font-size: 11px;")
 
     def show_beside(self, pet_rect: QRectF, screen_geo: QRectF, tab_key: Optional[str] = None) -> None:
         if tab_key:

@@ -11,8 +11,10 @@ import sys
 import zipfile
 from typing import List, Tuple
 
+from core.version import APP_VERSION
+
 ROOT = pathlib.Path(__file__).resolve().parent
-VERSION = "v1.0.1"
+VERSION = APP_VERSION
 APP_NAME = "LunarVowPet"
 ONEFILE_NAME = f"LunarVowPet-Windows-x64-{VERSION}"
 PORTABLE_ZIP_NAME = f"LunarVowPet-Windows-x64-{VERSION}-portable.zip"
@@ -47,6 +49,12 @@ HIDDEN_IMPORTS: Tuple[str, ...] = (
     "httpx",
     "ui.drawer",
     "ui.persona_dialog",
+    "ui.minigame_dialog",
+    "ui.badminton_game",
+    "ui.ball_window",
+    "ui.radial_menu",
+    "services.http_lite",
+    "engine.homu_rig",
 )
 
 EXCLUDE_MODULES: Tuple[str, ...] = (
@@ -111,7 +119,11 @@ def _runtime_data_pairs() -> List[Tuple[pathlib.Path, str]]:
     pairs: List[Tuple[pathlib.Path, str]] = [
         (ICON_PATH, "assets"),
         (ROOT / "assets" / "accessories" / "homu_plush.png", "assets/accessories"),
+        (ROOT / "assets" / "accessories" / "gothic_umbrella.png", "assets/accessories"),
+        (ROOT / "assets" / "accessories" / "gothic_umbrella_front.png", "assets/accessories"),
+        (ROOT / "assets" / "accessories" / "gothic_umbrella_back.png", "assets/accessories"),
         (ROOT / "assets" / "rig", "assets/rig"),
+        (ROOT / "assets" / "homu", "assets/homu"),
         (ROOT / "assets" / "voice" / "manifest.json", "assets/voice"),
         (ROOT / "assets" / "voice" / "lines", "assets/voice/lines"),
     ]

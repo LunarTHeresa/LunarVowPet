@@ -20,4 +20,6 @@ class EventBus(QObject):
     chat_reply_ready = pyqtSignal(object)           # ChatReply
     api_test_finished = pyqtSignal(bool, str)       # ok, status message
     api_models_fetched = pyqtSignal(int, bool, object, str)  # seq, ok, models, status message
+    update_check_finished = pyqtSignal(object, bool)         # UpdateInfo, is_manual
+    weather_fetched = pyqtSignal(object)                     # WeatherSnapshot
     metrics_updated = pyqtSignal(float, float, int) # rss_mb, cpu_pct, fps
