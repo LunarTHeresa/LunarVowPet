@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -1032,6 +1033,838 @@ class CoreTests(unittest.TestCase):
             # Next playback after idle suspend transparently reopens output stream
             audio.play_chime()
             self.assertTrue(audio._ensure_stream_active())
+        finally:
+            audio.close()
+
+    def test_deepseek_and_openai_api_compatibility(self) -> None:
+        import httpx
+        from core.models import BondState
+        from services.persona_brain import (
+            infer_default_model,
+            normalize_chat_completions_url,
+        )
+        from ui.drawer import CompanionDrawer
+
+        # 1. URL normalization across all common DeepSeek / OpenAI / Gemini / local forms
+        self.assertEqual(
+            normalize_chat_completions_url("https://api.deepseek.com"),
+            "https://api.deepseek.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            normalize_chat_completions_url("https://api.deepseek.com/"),
+            "https://api.deepseek.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            normalize_chat_completions_url("https://api.deepseek.com/v1"),
+            "https://api.deepseek.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            normalize_chat_completions_url("https://api.deepseek.com/chat/completions"),
+            "https://api.deepseek.com/chat/completions",
+        )
+        self.assertEqual(
+            normalize_chat_completions_url("https://api.deepseek.com/v1/chat/completions"),
+            "https://api.deepseek.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            normalize_chat_completions_url("api.deepseek.com"),
+            "https://api.deepseek.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            normalize_chat_completions_url("https://generativelanguage.googleapis.com/v1beta/openai"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        )
+        self.assertEqual(
+            normalize_chat_completions_url("localhost:11434/v1"),
+            "http://localhost:11434/v1/chat/completions",
+        )
+
+        # 2. Default model inference (updated to 2026 DeepSeek V4 lineup)
+        self.assertEqual(infer_default_model("https://api.deepseek.com", ""), "deepseek-flash")
+        self.assertEqual(
+            infer_default_model("https://api.deepseek.com", "deepseek-v4-pro"),
+            "deepseek-v4-pro",
+        )
+        self.assertEqual(infer_default_model("https://example.com/v1", ""), "")
+
+        # 3. Mocked httpx.Client flows (deepseek-chat, deepseek-reasoner, 402, ProxyError fallback, peek fallback)
+        recorded_calls: list[dict] = []
+
+        class _FakeResp:
+            def __init__(self, status_code: int, payload: dict | None = None, text: str = "") -> None:
+                self.status_code = status_code
+                self._payload = payload
+                self.text = text or (json.dumps(payload, ensure_ascii=False) if payload is not None else "")
+
+            def json(self):
+                if self._payload is None:
+                    raise ValueError("invalid json")
+                return self._payload
+
+        def _make_fake_client_cls(handler):
+            class _FakeClient:
+                def __init__(self, *args, **kwargs) -> None:
+                    self.trust_env = kwargs.get("trust_env", True)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+                def post(self, url, headers=None, json=None):
+                    recorded_calls.append({"url": url, "trust_env": self.trust_env, "json": json})
+                    return handler(url, self.trust_env, json)
+
+            return _FakeClient
+
+        brain = PersonaBrain()
+        ds_cfg = AppConfig(api_base_url="https://api.deepseek.com/chat/completions", api_key="sk-ds-test", model="")
+        st = BondState()
+
+        # 3a. deepseek-flash (V4.1-Flash inferred by default, disables thinking for snappy chat & supports thinking-400 retry)
+        with patch.object(
+            httpx,
+            "Client",
+            _make_fake_client_cls(
+                lambda _u, _te, _j: _FakeResp(
+                    200,
+                    {"choices": [{"message": {"content": "[MOOD:happy] 终于连上啦，人类！"}}]},
+                )
+            ),
+        ):
+            ok, msg = brain.test_connection(ds_cfg, "sk-ds-test")
+            self.assertTrue(ok)
+            self.assertIn("deepseek-flash", msg)
+            reply = brain.chat("你好呀", ds_cfg, "sk-ds-test", st)
+            self.assertEqual(reply.source, "llm")
+            self.assertEqual(reply.error, "")
+            self.assertEqual(reply.mood, PetMood.HAPPY)
+            self.assertEqual(reply.text, "终于连上啦，人类！")
+            self.assertEqual(recorded_calls[-1]["url"], "https://api.deepseek.com/chat/completions")
+            self.assertEqual(recorded_calls[-1]["json"]["model"], "deepseek-flash")
+            self.assertEqual(recorded_calls[-1]["json"].get("thinking"), {"type": "disabled"})
+
+        # 3a2. Relay that rejects 'thinking' field with 400 automatically retries without it
+        recorded_calls.clear()
+
+        def _thinking_reject_handler(_u, _te, j):
+            if "thinking" in j:
+                return _FakeResp(400, {"error": {"message": "unknown field: thinking"}})
+            return _FakeResp(200, {"choices": [{"message": {"content": "[MOOD:happy] 自动兼容中转站啦！"}}]})
+
+        with patch.object(httpx, "Client", _make_fake_client_cls(_thinking_reject_handler)):
+            reply = brain.chat("中转测试", ds_cfg, "sk-ds-test", st)
+            self.assertEqual(reply.source, "llm")
+            self.assertEqual(len(recorded_calls), 2)
+            self.assertNotIn("thinking", recorded_calls[-1]["json"])
+            self.assertGreaterEqual(recorded_calls[-1]["json"]["max_tokens"], 1024)
+
+        # 3b. deepseek-reasoner (no temperature, larger max_tokens, strips <think> blocks)
+        recorded_calls.clear()
+        r1_cfg = AppConfig(api_base_url="https://api.deepseek.com", api_key="sk-ds-test", model="deepseek-reasoner")
+        with patch.object(
+            httpx,
+            "Client",
+            _make_fake_client_cls(
+                lambda _u, _te, _j: _FakeResp(
+                    200,
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "reasoning_content": "先想想怎么用月下的口吻回复。",
+                                    "content": "<think>内心独白</think>[MOOD:shy] 哼，才没有偷偷想你呢。",
+                                }
+                            }
+                        ]
+                    },
+                )
+            ),
+        ):
+            ok, _msg = brain.test_connection(r1_cfg, "sk-ds-test")
+            self.assertTrue(ok)
+            self.assertGreaterEqual(recorded_calls[-1]["json"]["max_tokens"], 256)
+            reply = brain.chat("想你了", r1_cfg, "sk-ds-test", st)
+            self.assertEqual(reply.source, "llm")
+            self.assertEqual(reply.mood, PetMood.SHY)
+            self.assertEqual(reply.text, "哼，才没有偷偷想你呢。")
+            chat_payload = recorded_calls[-1]["json"]
+            self.assertGreaterEqual(chat_payload["max_tokens"], 1024)
+            self.assertNotIn("temperature", chat_payload)
+
+        # 3c. 402 Insufficient Balance surfaces cleanly in test_connection & offline fallback reply.error
+        with patch.object(
+            httpx,
+            "Client",
+            _make_fake_client_cls(
+                lambda _u, _te, _j: _FakeResp(402, {"error": {"message": "Insufficient Balance"}})
+            ),
+        ):
+            ok, msg = brain.test_connection(r1_cfg, "sk-ds-test")
+            self.assertFalse(ok)
+            self.assertIn("402", msg)
+            reply = brain.chat("你好", r1_cfg, "sk-ds-test", st)
+            self.assertEqual(reply.source, "offline")
+            self.assertIn("402", reply.error)
+            self.assertIn("402", brain.last_error)
+
+        # 3d. ProxyError automatically falls back to direct trust_env=False and succeeds
+        recorded_calls.clear()
+
+        def _proxy_fallback_handler(_u, trust_env, _j):
+            if trust_env:
+                raise httpx.ProxyError("dead local proxy")
+            return _FakeResp(200, {"choices": [{"message": {"content": "[MOOD:idle] 绕开坏代理连上啦，人类。"}}]})
+
+        with patch.object(httpx, "Client", _make_fake_client_cls(_proxy_fallback_handler)):
+            reply = brain.chat("测试代理", ds_cfg, "sk-ds-test", st)
+            self.assertEqual(reply.source, "llm")
+            self.assertEqual(reply.error, "")
+            self.assertEqual([c["trust_env"] for c in recorded_calls], [True, False])
+
+        # 3e. peek_screen uses native vision on deepseek-flash (V4.1-Flash), text-only on deepseek-v4-pro, and falls back on vision 400
+        recorded_calls.clear()
+        snap = DesktopSnapshot(process="Code.exe", title="app.py", category="code", cpu_percent=22.0, hour=21)
+        with patch.object(
+            httpx,
+            "Client",
+            _make_fake_client_cls(
+                lambda _u, _te, j: _FakeResp(
+                    200, {"choices": [{"message": {"content": "[MOOD:happy] 人类又在认真写代码呀。"}}]}
+                )
+            ),
+        ):
+            peek_flash = brain.peek_screen("ZmFrZQ==", snap, ds_cfg, "sk-ds-test")
+            self.assertEqual(peek_flash.source, "vision")
+            self.assertIsInstance(recorded_calls[-1]["json"]["messages"][-1]["content"], list)
+
+            pro_cfg = AppConfig(api_base_url="https://api.deepseek.com", api_key="sk-ds-test", model="deepseek-v4-pro")
+            peek_pro = brain.peek_screen("ZmFrZQ==", snap, pro_cfg, "sk-ds-test")
+            self.assertEqual(peek_pro.source, "llm")
+            self.assertEqual(peek_pro.mood, PetMood.HAPPY)
+            # DeepSeek-V4-Pro is text-only and skips image_url directly
+            self.assertIsInstance(recorded_calls[-1]["json"]["messages"][-1]["content"], str)
+
+        recorded_calls.clear()
+        generic_cfg = AppConfig(api_base_url="https://api.example.com/v1", api_key="sk-gen", model="text-only-m")
+
+        def _vision_400_handler(_u, _te, j):
+            user_msg = j["messages"][-1]["content"]
+            if isinstance(user_msg, list):
+                return _FakeResp(400, {"error": {"message": "image_url not supported"}})
+            return _FakeResp(200, {"choices": [{"message": {"content": "[MOOD:pout] 虽然看不清图，但我知道你在看屏幕哦。"}}]})
+
+        with patch.object(httpx, "Client", _make_fake_client_cls(_vision_400_handler)):
+            peek_gen = brain.peek_screen("ZmFrZQ==", snap, generic_cfg, "sk-gen")
+            self.assertEqual(peek_gen.source, "llm")
+            self.assertEqual(peek_gen.mood, PetMood.POUT)
+            self.assertEqual(len(recorded_calls), 2)
+
+        # 4. CompanionDrawer keeps unsaved API inputs across unrelated load_config & supports Provider dropdown
+        drawer = CompanionDrawer(
+            on_send_chat=lambda _t: None,
+            on_peek=lambda: None,
+            on_replay_line=lambda _t: None,
+            on_play_gallery=lambda _lid: None,
+            on_feed_snack=lambda _k: None,
+            on_set_accessory=lambda _a: None,
+            on_cute_action=lambda _a: None,
+            on_start_focus=lambda _m: None,
+            on_stop_focus=lambda: None,
+            on_save_config=lambda _d: None,
+            on_scale_preview=lambda _s: None,
+        )
+        drawer.load_config(AppConfig())
+        drawer._api_url.setText("https://api.deepseek.com")
+        drawer._api_key.setText("sk-unsaved-secret")
+        drawer._api_model.setEditText("deepseek-chat")
+        # Simulate scale/patrol config reload with unchanged saved API values (empty)
+        drawer.load_config(AppConfig(scale=1.25, patrol_enabled=True))
+        self.assertEqual(drawer._api_url.text(), "https://api.deepseek.com")
+        self.assertEqual(drawer._api_key.text(), "sk-unsaved-secret")
+        self.assertEqual(drawer._api_model.currentText(), "deepseek-chat")
+
+        # Selecting provider fills URL without wiping existing API Key and does NOT fake-prefill hardcoded models
+        drawer._api_url.setText("")
+        drawer._api_model.setEditText("")
+        ds_idx = drawer._provider_combo.findData("deepseek")
+        self.assertGreater(ds_idx, 0)
+        drawer._provider_combo.setCurrentIndex(ds_idx)
+        self.assertEqual(drawer._api_url.text(), "https://api.deepseek.com")
+        self.assertEqual(drawer._api_model.currentText(), "")
+        self.assertEqual(drawer._api_key.text(), "sk-unsaved-secret")
+        # Live fetched V4 models replace stale text cleanly
+        drawer._api_model.setEditText("deepseek-chat")
+        drawer.set_fetched_models(True, ["deepseek-flash", "deepseek-v4-pro"], "已从接口实时拉取 2 个模型")
+        self.assertEqual(drawer._api_model.currentText(), "deepseek-flash")
+        self.assertEqual([drawer._api_model.itemText(i) for i in range(drawer._api_model.count())], ["deepseek-flash", "deepseek-v4-pro"])
+        drawer.close()
+
+    def test_mainstream_providers_and_auto_model_discovery(self) -> None:
+        import httpx
+        from core.models import BondState
+        from services.persona_brain import (
+            PROVIDER_PRESETS,
+            detect_api_protocol,
+            filter_and_sort_models,
+            is_api_configured,
+            normalize_models_url,
+        )
+        from ui.drawer import CompanionDrawer
+
+        # 1. Protocol detection & models URL normalization across all mainstream providers
+        self.assertGreaterEqual(len(PROVIDER_PRESETS), 13)
+        self.assertEqual(detect_api_protocol("https://api.deepseek.com"), "openai")
+        self.assertEqual(detect_api_protocol("https://api.anthropic.com"), "anthropic")
+        self.assertEqual(detect_api_protocol("https://generativelanguage.googleapis.com"), "gemini")
+        self.assertEqual(detect_api_protocol("https://generativelanguage.googleapis.com/v1beta/openai"), "openai")
+
+        expected_model_urls = {
+            "https://api.deepseek.com": "https://api.deepseek.com/v1/models",
+            "https://api.deepseek.com/chat/completions": "https://api.deepseek.com/v1/models",
+            "https://api.deepseek.com/v1/chat/completions": "https://api.deepseek.com/v1/models",
+            "https://api.openai.com/v1": "https://api.openai.com/v1/models",
+            "https://api.anthropic.com": "https://api.anthropic.com/v1/models",
+            "https://generativelanguage.googleapis.com": "https://generativelanguage.googleapis.com/v1beta/models",
+            "https://generativelanguage.googleapis.com/v1beta/openai": "https://generativelanguage.googleapis.com/v1beta/openai/models",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1": "https://dashscope.aliyuncs.com/compatible-mode/v1/models",
+            "https://api.moonshot.cn/v1": "https://api.moonshot.cn/v1/models",
+            "https://open.bigmodel.cn/api/paas/v4": "https://open.bigmodel.cn/api/paas/v4/models",
+            "https://api.siliconflow.cn/v1": "https://api.siliconflow.cn/v1/models",
+            "https://ark.cn-beijing.volces.com/api/v3": "https://ark.cn-beijing.volces.com/api/v3/models",
+            "https://openrouter.ai/api/v1": "https://openrouter.ai/api/v1/models",
+            "https://api.x.ai/v1": "https://api.x.ai/v1/models",
+            "http://localhost:11434/v1": "http://localhost:11434/v1/models",
+        }
+        for raw, expected in expected_model_urls.items():
+            self.assertEqual(normalize_models_url(raw), expected, raw)
+
+        # 2. filter_and_sort_models strips noise & keeps chat models sorted cleanly
+        filtered = filter_and_sort_models([
+            "text-embedding-3-small",
+            "whisper-1",
+            "tts-1",
+            "dall-e-3",
+            "models/gemini-2.0-flash",
+            "gpt-4o-mini",
+            "deepseek-reasoner",
+            "deepseek-chat",
+            "deepseek-chat",
+            "bge-m3-rerank",
+            "imagen-3.0-generate-002",
+        ])
+        self.assertEqual(filtered, ["deepseek-chat", "deepseek-reasoner", "gpt-4o-mini", "gemini-2.0-flash"])
+        # Keep non-chat if ONLY embeddings returned
+        self.assertEqual(filter_and_sort_models(["text-embedding-3-small"]), ["text-embedding-3-small"])
+
+        # 3. Mocked list_models + multi-protocol chat & vision
+        calls: list[dict] = []
+
+        class _FakeResp:
+            def __init__(self, status_code: int, payload: dict | None = None, text: str = "") -> None:
+                self.status_code = status_code
+                self._payload = payload
+                self.text = text or (json.dumps(payload, ensure_ascii=False) if payload is not None else "")
+
+            def json(self):
+                if self._payload is None:
+                    raise ValueError("invalid json")
+                return self._payload
+
+        def _make_client_cls(handler):
+            class _Client:
+                def __init__(self, *args, **kwargs) -> None:
+                    self.trust_env = kwargs.get("trust_env", True)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+                def get(self, url, headers=None):
+                    calls.append({"method": "GET", "url": url, "headers": headers or {}, "trust_env": self.trust_env})
+                    return handler("GET", url, headers or {}, None, self.trust_env)
+
+                def post(self, url, headers=None, json=None):
+                    calls.append({"method": "POST", "url": url, "headers": headers or {}, "json": json, "trust_env": self.trust_env})
+                    return handler("POST", url, headers or {}, json, self.trust_env)
+
+            return _Client
+
+        brain = PersonaBrain()
+        st = BondState()
+
+        # 3a. OpenAI-compatible GET /v1/models + o4-mini max_completion_tokens
+        calls.clear()
+        with patch.object(
+            httpx,
+            "Client",
+            _make_client_cls(
+                lambda m, u, h, j, te: (
+                    _FakeResp(200, {"data": [{"id": "whisper-1"}, {"id": "o4-mini"}, {"id": "gpt-4o-mini"}]})
+                    if m == "GET"
+                    else _FakeResp(200, {"choices": [{"message": {"content": "[MOOD:happy] 人类，我在呢！"}}]})
+                )
+            ),
+        ):
+            ok, models, _msg = brain.list_models("https://api.openai.com/v1", "sk-openai-test")
+            self.assertTrue(ok)
+            self.assertEqual(models, ["gpt-4o-mini", "o4-mini"])
+            self.assertEqual(calls[0]["headers"].get("Authorization"), "Bearer sk-openai-test")
+
+            o4_cfg = AppConfig(api_base_url="https://api.openai.com/v1", api_key="sk-openai-test", model="o4-mini")
+            reply = brain.chat("嗨", o4_cfg, "sk-openai-test", st)
+            self.assertEqual(reply.source, "llm")
+            o4_body = calls[-1]["json"]
+            self.assertIn("max_completion_tokens", o4_body)
+            self.assertNotIn("max_tokens", o4_body)
+            self.assertNotIn("temperature", o4_body)
+
+        # 3b. Anthropic native GET /v1/models + POST /v1/messages (chat + vision)
+        calls.clear()
+        ant_cfg = AppConfig(
+            api_base_url="https://api.anthropic.com",
+            api_key="sk-ant-test",
+            model="claude-sonnet-4-20250514",
+        )
+        with patch.object(
+            httpx,
+            "Client",
+            _make_client_cls(
+                lambda m, u, h, j, te: (
+                    _FakeResp(200, {"data": [{"id": "claude-sonnet-4-20250514"}, {"id": "claude-3-5-haiku-latest"}]})
+                    if m == "GET"
+                    else _FakeResp(200, {"content": [{"type": "text", "text": "[MOOD:shy] 干嘛突然看人家…"}]})
+                )
+            ),
+        ):
+            ok, models, _ = brain.list_models("https://api.anthropic.com", "sk-ant-test")
+            self.assertTrue(ok)
+            self.assertEqual(models[0], "claude-sonnet-4-20250514")
+            self.assertEqual(calls[0]["headers"].get("x-api-key"), "sk-ant-test")
+            self.assertEqual(calls[0]["headers"].get("anthropic-version"), "2023-06-01")
+
+            r_chat = brain.chat("抱抱", ant_cfg, "sk-ant-test", st)
+            self.assertEqual(r_chat.source, "llm")
+            self.assertEqual(r_chat.mood, PetMood.SHY)
+            self.assertEqual(calls[-1]["url"], "https://api.anthropic.com/v1/messages")
+
+            snap = DesktopSnapshot(process="Code.exe", title="app.py", category="code", cpu_percent=18.0, hour=22)
+            r_vis = brain.peek_screen("ZmFrZQ==", snap, ant_cfg, "sk-ant-test")
+            self.assertEqual(r_vis.source, "vision")
+            vis_content = calls[-1]["json"]["messages"][0]["content"]
+            self.assertEqual(vis_content[1]["type"], "image")
+
+        # 3c. Gemini native GET /v1beta/models + POST :generateContent (skips thought:true + vision inlineData)
+        calls.clear()
+        gem_cfg = AppConfig(
+            api_base_url="https://generativelanguage.googleapis.com",
+            api_key="AIza-test-key",
+            model="gemini-2.5-flash",
+        )
+        with patch.object(
+            httpx,
+            "Client",
+            _make_client_cls(
+                lambda m, u, h, j, te: (
+                    _FakeResp(
+                        200,
+                        {
+                            "models": [
+                                {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                                {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                            ]
+                        },
+                    )
+                    if m == "GET"
+                    else _FakeResp(
+                        200,
+                        {
+                            "candidates": [
+                                {
+                                    "content": {
+                                        "parts": [
+                                            {"text": "内心思考过程", "thought": True},
+                                            {"text": "[MOOD:happy] 捕捉到人类啦！"},
+                                        ]
+                                    }
+                                }
+                            ]
+                        },
+                    )
+                )
+            ),
+        ):
+            ok, models, _ = brain.list_models("https://generativelanguage.googleapis.com", "AIza-test-key")
+            self.assertTrue(ok)
+            self.assertEqual(models, ["gemini-2.5-flash"])
+            self.assertEqual(calls[0]["headers"].get("x-goog-api-key"), "AIza-test-key")
+
+            r_gem = brain.chat("在吗", gem_cfg, "AIza-test-key", st)
+            self.assertEqual(r_gem.source, "llm")
+            self.assertEqual(r_gem.text, "捕捉到人类啦！")
+            self.assertIn(":generateContent", calls[-1]["url"])
+
+            r_gvis = brain.peek_screen("ZmFrZQ==", snap, gem_cfg, "AIza-test-key")
+            self.assertEqual(r_gvis.source, "vision")
+            parts = calls[-1]["json"]["contents"][-1]["parts"]
+            self.assertEqual(parts[1]["inlineData"]["mimeType"], "image/jpeg")
+
+        # 3d. Ollama local endpoint works without API key & skips Authorization header
+        calls.clear()
+        ol_cfg = AppConfig(api_base_url="http://localhost:11434/v1", api_key="", model="qwen2.5:7b")
+        self.assertTrue(is_api_configured(ol_cfg.api_base_url, ol_cfg.api_key))
+        with patch.object(
+            httpx,
+            "Client",
+            _make_client_cls(
+                lambda m, u, h, j, te: (
+                    _FakeResp(200, {"data": [{"id": "qwen2.5:7b"}, {"id": "llama3.2"}]})
+                    if m == "GET"
+                    else _FakeResp(200, {"choices": [{"message": {"content": "[MOOD:idle] 本地模型就绪~"}}]})
+                )
+            ),
+        ):
+            ok, models, _ = brain.list_models("http://localhost:11434/v1", "")
+            self.assertTrue(ok)
+            self.assertIn("qwen2.5:7b", models)
+            self.assertNotIn("Authorization", calls[0]["headers"])
+            r_ol = brain.chat("测试本地", ol_cfg, "", st)
+            self.assertEqual(r_ol.source, "llm")
+            self.assertNotIn("Authorization", calls[-1]["headers"])
+
+        # 3e. 404 on /models returns curated 2026 fallback models, /v1/models->/models retry, & ProxyError retry on GET
+        calls.clear()
+        with patch.object(
+            httpx,
+            "Client",
+            _make_client_cls(lambda m, u, h, j, te: _FakeResp(404, {"error": {"message": "Not Found"}})),
+        ):
+            ok, models, msg = brain.list_models("https://open.bigmodel.cn/api/paas/v4", "sk-zhipu")
+            self.assertFalse(ok)
+            self.assertIn("glm-5.3-flash", models)
+            self.assertIn("参考模型", msg)
+
+        calls.clear()
+
+        def _v1_fallback_handler(m, u, h, j, te):
+            if u.endswith("/v1/models"):
+                return _FakeResp(404, {"error": {"message": "Not Found"}})
+            return _FakeResp(200, {"data": [{"id": "deepseek-v4-pro"}, {"id": "deepseek-flash"}]})
+
+        with patch.object(httpx, "Client", _make_client_cls(_v1_fallback_handler)):
+            ok, models, msg = brain.list_models("https://api.deepseek.com", "sk-ds")
+            self.assertTrue(ok)
+            self.assertEqual(models, ["deepseek-flash", "deepseek-v4-pro"])
+            self.assertIn("V4.1-Flash", msg)
+            self.assertIn("V4-Pro", msg)
+            self.assertEqual([c["url"] for c in calls], ["https://api.deepseek.com/v1/models", "https://api.deepseek.com/models"])
+
+        calls.clear()
+
+        def _get_proxy_fallback(m, u, h, j, te):
+            if te:
+                raise httpx.ProxyError("proxy down")
+            return _FakeResp(200, {"data": [{"id": "deepseek-flash"}, {"id": "deepseek-v4-pro"}]})
+
+        with patch.object(httpx, "Client", _make_client_cls(_get_proxy_fallback)):
+            ok, models, _ = brain.list_models("https://api.deepseek.com", "sk-ds")
+            self.assertTrue(ok)
+            self.assertEqual(models, ["deepseek-flash", "deepseek-v4-pro"])
+            self.assertEqual([c["trust_env"] for c in calls], [True, False])
+
+        # 4. CompanionDrawer UI: provider switch, live fetched models, auto-fetch trigger & unsaved protection
+        fetch_requests: list[tuple[str, str]] = []
+        drawer = CompanionDrawer(
+            on_send_chat=lambda _t: None,
+            on_peek=lambda: None,
+            on_replay_line=lambda _t: None,
+            on_play_gallery=lambda _lid: None,
+            on_feed_snack=lambda _k: None,
+            on_set_accessory=lambda _a: None,
+            on_cute_action=lambda _a: None,
+            on_start_focus=lambda _m: None,
+            on_stop_focus=lambda: None,
+            on_save_config=lambda _d: None,
+            on_scale_preview=lambda _s: None,
+            on_fetch_models=lambda u, k: fetch_requests.append((u, k)),
+        )
+        drawer.load_config(AppConfig())
+
+        # Select Anthropic -> fills URL without wiping key; then populate fetched list
+        drawer._api_key.setText("sk-ant-unsaved-123456")
+        ant_idx = drawer._provider_combo.findData("anthropic")
+        drawer._provider_combo.setCurrentIndex(ant_idx)
+        self.assertEqual(drawer._api_url.text(), "https://api.anthropic.com")
+        self.assertEqual(drawer._api_key.text(), "sk-ant-unsaved-123456")
+
+        drawer.set_fetched_models(True, ["claude-sonnet-5-6", "claude-haiku-5-5"], "已从接口实时拉取 2 个模型")
+        self.assertEqual(drawer._api_model.count(), 2)
+        self.assertEqual(drawer._api_model.currentText(), "claude-sonnet-5-6")
+
+        # Unrelated config reload does NOT wipe unsaved URL / Key / Model
+        drawer.load_config(AppConfig(patrol_enabled=True, scale=1.15))
+        self.assertEqual(drawer._api_url.text(), "https://api.anthropic.com")
+        self.assertEqual(drawer._api_key.text(), "sk-ant-unsaved-123456")
+        self.assertEqual(drawer._api_model.currentText(), "claude-sonnet-5-6")
+
+        # Switching to DeepSeek & pasting Key triggers auto-fetch debounce cleanly via textChanged
+        fetch_requests.clear()
+        ds_idx = drawer._provider_combo.findData("deepseek")
+        drawer._provider_combo.setCurrentIndex(ds_idx)
+        drawer._api_key.setText("sk-ds-valid-key-9999")
+        self.assertTrue(drawer._auto_fetch_timer.isActive())
+        drawer._auto_fetch_timer.stop()
+        drawer._on_auto_fetch_timeout()
+        self.assertEqual(fetch_requests, [("https://api.deepseek.com", "sk-ds-valid-key-9999")])
+        drawer.close()
+
+    def test_chat_no_truncation_and_custom_persona(self) -> None:
+        import httpx
+        from PyQt6.QtCore import Qt
+        from core.models import BondState
+        from services.persona_brain import (
+            DEFAULT_PERSONA_PROMPT,
+            PERSONA_TEMPLATES,
+            build_system_prompt,
+        )
+        from ui.persona_dialog import PersonaEditorDialog
+        from ui.speech_bubble import SpeechBubble
+
+        # 1. Incomplete tag guard & ConfigStore persistence of custom_system_prompt
+        mood_m, text_m = parse_mood_reply("[M")
+        self.assertEqual(mood_m, PetMood.IDLE)
+        self.assertNotIn("[M", text_m)
+        self.assertGreater(len(text_m), 5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(pathlib.Path(tmp))
+            cfg_saved = store.update_config(custom_system_prompt="我是温柔学姐人设，称呼用户为学弟。")
+            self.assertEqual(cfg_saved.custom_system_prompt, "我是温柔学姐人设，称呼用户为学弟。")
+            store2 = ConfigStore(pathlib.Path(tmp))
+            self.assertEqual(store2.get_config().custom_system_prompt, "我是温柔学姐人设，称呼用户为学弟。")
+
+        # 2. build_system_prompt separates persona body & injects hidden [MOOD:...] protocol
+        default_built = build_system_prompt("")
+        self.assertIn(DEFAULT_PERSONA_PROMPT.strip(), default_built)
+        self.assertIn("[MOOD:happy]", default_built)
+
+        custom_built = build_system_prompt("我是猫咪女仆，句尾加喵。")
+        self.assertIn("猫咪女仆", custom_built)
+        self.assertNotIn("吸血鬼形态", custom_built)
+        self.assertIn("[MOOD:happy]", custom_built)
+
+        # 3. Anti-truncation token budgets, finish_reason='length' retry (8192), & corrupt '[M' history scrub
+        calls: list[dict] = []
+
+        class _FakeResp:
+            def __init__(self, status_code: int, payload: dict) -> None:
+                self.status_code = status_code
+                self._payload = payload
+                self.text = json.dumps(payload, ensure_ascii=False)
+
+            def json(self):
+                return self._payload
+
+        def _make_client_cls(handler):
+            class _Client:
+                def __init__(self, *args, **kwargs) -> None:
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+                def post(self, url, headers=None, json=None):
+                    calls.append(json)
+                    return handler(json)
+
+            return _Client
+
+        brain = PersonaBrain()
+        ds_cfg = AppConfig(
+            api_base_url="https://api.deepseek.com",
+            api_key="sk-ds-test",
+            model="deepseek-flash",
+            custom_system_prompt="你是毒舌傲娇的月下管家。",
+        )
+        dirty_state = BondState(
+            chat_history=[
+                {"role": "user", "content": "早上好"},
+                {"role": "assistant", "content": "[M", "mood": "idle"},
+                {"role": "user", "content": "前一轮"},
+                {"role": "assistant", "content": "早安，人类。", "mood": "happy"},
+            ]
+        )
+
+        def _trunc_then_ok_handler(payload):
+            if payload.get("max_tokens", 0) < 8192:
+                return _FakeResp(
+                    200,
+                    {"choices": [{"finish_reason": "length", "message": {"content": "[M"}}]},
+                )
+            return _FakeResp(
+                200,
+                {"choices": [{"finish_reason": "stop", "message": {"content": "[MOOD:happy] 早上好人类！昨晚睡得好吗？"}}]},
+            )
+
+        with patch.object(httpx, "Client", _make_client_cls(_trunc_then_ok_handler)):
+            reply = brain.chat("早上好呀", ds_cfg, "sk-ds-test", dirty_state)
+            self.assertEqual(reply.source, "llm")
+            self.assertEqual(reply.error, "")
+            self.assertEqual(reply.text, "早上好人类！昨晚睡得好吗？")
+            self.assertEqual(len(calls), 2)
+            self.assertGreaterEqual(calls[0]["max_tokens"], 4096)
+            self.assertEqual(calls[1]["max_tokens"], 8192)
+            sent_contents = [m["content"] for m in calls[0]["messages"]]
+            self.assertNotIn("[M", sent_contents)
+            self.assertIn("毒舌傲娇的月下管家", sent_contents[0])
+
+        # Standard OpenAI-compat sends >= 2048 tokens
+        calls.clear()
+        oai_cfg = AppConfig(api_base_url="https://api.example.com/v1", api_key="sk-x", model="gpt-test")
+        with patch.object(
+            httpx,
+            "Client",
+            _make_client_cls(
+                lambda _j: _FakeResp(200, {"choices": [{"finish_reason": "stop", "message": {"content": "[MOOD:idle] 完整测试回复。"}}]})
+            ),
+        ):
+            r_oai = brain.chat("你好", oai_cfg, "sk-x", BondState())
+            self.assertEqual(r_oai.text, "完整测试回复。")
+            self.assertGreaterEqual(calls[0]["max_tokens"], 2048)
+
+        # 4. PersonaEditorDialog template switch, reset & save
+        saved_prompts: list[str] = []
+        dlg = PersonaEditorDialog(on_save_persona=lambda txt: saved_prompts.append(txt))
+        dlg.load_prompt("")
+        self.assertEqual(dlg.current_effective_prompt(), "")
+        dlg._template_buttons["assistant"].click()
+        self.assertNotEqual(dlg.current_effective_prompt(), "")
+        self.assertIn("全能", dlg.current_effective_prompt())
+        dlg._reset_btn.click()
+        self.assertEqual(dlg.current_effective_prompt(), "")
+        dlg._editor.setPlainText("你是赛博朋克月下黑客，叫我老板。")
+        dlg._save_btn.click()
+        self.assertEqual(saved_prompts, ["你是赛博朋克月下黑客，叫我老板。"])
+        dlg.close()
+
+        # 5. SpeechBubble clamps giant replies cleanly and preserves full text on normal replies
+        bubble = SpeechBubble(get_bands=lambda: [0.1] * 5)
+        bubble.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        med = "早上好，人类！新的一天开始了，今天也要记得多喝水、按时休息哦，我会一直陪在你身边看着你的。"
+        bubble.show_speech(med, PetMood.HAPPY, 3.0)
+        self.assertEqual(bubble._display_text, med)
+        self.assertGreaterEqual(bubble.height(), 108)
+
+        huge = "月下今天准备了草莓蛋糕、马卡龙和绯红玫瑰红茶，还想听你讲工作和生活里的每一件小事。" * 25
+        bubble.show_speech(huge, PetMood.HAPPY, 3.0)
+        self.assertLessEqual(bubble.height(), 320)
+        self.assertTrue(bubble._display_text.endswith("…（完整内容见对话匣）"))
+        bubble.close()
+
+    def test_throw_physics_airborne_pose_and_eco_60fps(self) -> None:
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtGui import QPainter
+        from core.models import PerfMode
+        from ui.pet_window import PetWindow
+
+        # 1. PetAnimator airborne flight kinematics, bank tilt, shadow hide, and landing recovery
+        anim = PetAnimator()
+        anim.begin_drag()
+        anim.begin_throw(vx=540.0, vy=-360.0)
+        self.assertTrue(anim.is_airborne)
+        self.assertTrue(anim.is_active_motion)
+
+        pose = None
+        for _ in range(12):
+            anim.update_airborne_velocity(500.0, -180.0)
+            pose = anim.step(0.016)
+            self.assertTrue(0.8 <= pose.scale_x <= 1.2)
+            self.assertTrue(0.8 <= pose.scale_y <= 1.2)
+        self.assertIsNotNone(pose)
+        assert pose is not None
+        self.assertEqual(pose.curr_mood, PetMood.DRAG)
+        self.assertEqual(pose.rotation_deg, 0.0)
+        self.assertGreater(abs(pose.air_tilt_deg), 5.0)
+        self.assertEqual(pose.shadow_alpha, 0.0)
+        self.assertGreater(pose.arm_left_deg, 45.0)
+        self.assertLess(pose.arm_right_deg, -45.0)
+
+        anim.bounce_impact(wall=True)
+        pose_b = anim.step(0.016)
+        self.assertTrue(anim.is_airborne)
+        self.assertTrue(0.8 <= pose_b.scale_x <= 1.2)
+
+        anim.land_impact()
+        self.assertFalse(anim.is_airborne)
+        self.assertEqual(anim.mood, PetMood.HAPPY)
+
+        # Verify ChibiRigRenderer paints airborne banked pose cleanly without crash
+        rig = ChibiRigRenderer()
+        self.assertTrue(rig.ready)
+        from PyQt6.QtCore import QRectF
+        from PyQt6.QtGui import QImage
+        canvas = QImage(410, 470, QImage.Format.Format_ARGB32)
+        canvas.fill(0)
+        p = QPainter(canvas)
+        rig.paint_rig(p, pose, QRectF(65.0, 86.0, 280.0, 350.0))
+        p.end()
+
+        # 2. PetWindow ECO mode switches to 16ms (60 FPS) during physics & drag, and ceiling bounce stays bounded
+        audio = AudioEngine()
+        try:
+            pet = PetWindow(
+                sprites=SpriteBank(),
+                animator=PetAnimator(),
+                vfx=VfxEngine(),
+                audio=audio,
+                on_headpat=lambda: None,
+                on_poke=lambda _s: None,
+                on_drag_start=lambda: None,
+                on_drag_end=lambda: None,
+                on_right_click=lambda _p: None,
+                on_open_bond=lambda: None,
+                on_anchor_moved=lambda _x, _y: None,
+            )
+            pet.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            pet.set_perf_mode(PerfMode.ECO)
+            pet._physics_active = True
+            pet._physics_reason = "throw"
+            pet._update_adaptive_interval()
+            self.assertEqual(pet._render_timer.interval(), 16)
+
+            # Rolling velocity window: fast flick returns velocity; pause returns (0, 0)
+            pet._drag_samples.clear()
+            pet._drag_samples.append((10.000, 100.0, 300.0))
+            pet._drag_samples.append((10.040, 260.0, 200.0))
+            vx, vy = pet._compute_throw_velocity(now_ts=10.050)
+            self.assertGreater(vx, 3000.0)
+            self.assertLess(vy, -2000.0)
+            vx_idle, vy_idle = pet._compute_throw_velocity(now_ts=10.300)
+            self.assertEqual((vx_idle, vy_idle), (0.0, 0.0))
+
+            # Simulate ceiling hit at 60 FPS step -> stays >= min_y and reverses downward vel_y
+            pet.show()
+            geo = pet.screen().availableGeometry()
+            sr_p = pet._sprite_rect()
+            min_y = float(geo.top() - sr_p.top() + 8.0)
+            pet._move_f(float(geo.center().x() - pet.width() / 2), min_y + 2.0)
+            pet._throw_geo = geo
+            pet._vel_x = 180.0
+            pet._vel_y = -620.0
+            pet._physics_reason = "throw"
+            pet._physics_active = True
+            pet._animator.begin_throw(180.0, -620.0)
+            pet._last_frame_ts = time.perf_counter() - 0.016
+            pet._on_frame()
+            self.assertGreaterEqual(pet._pos_fy, min_y)
+            self.assertGreater(pet._vel_y, 0.0)
+            pet.close()
         finally:
             audio.close()
 

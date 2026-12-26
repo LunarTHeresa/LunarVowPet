@@ -27,7 +27,7 @@ from engine.audio_engine import AudioEngine
 from engine.sprite_bank import SpriteBank
 from engine.vfx import VfxEngine
 from services.fortune_service import draw_fortune
-from services.persona_brain import PersonaBrain
+from services.persona_brain import INCOMPLETE_MOOD_TAG_RE, PersonaBrain, infer_default_model, is_api_configured
 from services.screen_peek import capture_screen_jpeg
 from services.voice_service import VoiceService
 from services.win_autostart import GlobalHotkeyFilter, is_autostart_enabled, set_autostart_enabled
@@ -40,6 +40,7 @@ from ui.tray import PetTray
 
 if False:  # type-checking hint without eager Qt widget import overhead
     from ui.drawer import CompanionDrawer
+    from ui.persona_dialog import PersonaEditorDialog
 
 SINGLE_INSTANCE_KEY = "LunarVowCrimsonLoveDesktopPet_v1"
 
@@ -94,6 +95,7 @@ class LunarVowController:
         self._next_water_ts: Optional[float] = None
         self._last_chime_hour = datetime.datetime.now().hour
         self._pending_scale: Optional[float] = None
+        self._models_fetch_seq = 0
         self._proc = psutil.Process(os.getpid())
         self._proc.cpu_percent(interval=None)
 
@@ -136,6 +138,7 @@ class LunarVowController:
         self.pet.set_butterfly_window(self.butterfly)
         self.radial = RadialMenu(on_action=self._handle_radial_action)
         self._drawer: Optional["CompanionDrawer"] = None
+        self._persona_dialog: Optional["PersonaEditorDialog"] = None
         self.tray = PetTray(
             on_toggle_visible=self._toggle_visible,
             on_summon_center=self.pet.summon_to_center,
@@ -187,6 +190,7 @@ class LunarVowController:
         self.bus.speech_started.connect(self._on_speech_started)
         self.bus.chat_reply_ready.connect(self._on_chat_reply_ready)
         self.bus.api_test_finished.connect(self._on_api_test_finished)
+        self.bus.api_models_fetched.connect(self._on_api_models_fetched)
         self.bus.mood_changed.connect(self._on_mood_changed)
 
     def _on_mood_changed(self, mood_val: str) -> None:
@@ -250,13 +254,21 @@ class LunarVowController:
                 on_stop_voice=self.audio.stop_voice,
                 on_set_autostart=self._handle_set_autostart,
                 on_daily_checkin=self._handle_daily_checkin,
+                on_fetch_models=self._handle_fetch_models,
+                on_open_persona=self._open_persona_editor,
             )
             self._drawer.populate_gallery(self.voices.all_lines())
             for turn in self.store.get_state().chat_history[-6:]:
-                self._drawer.append_chat_message(turn.get("role", "user"), turn.get("content", ""))
+                content = str(turn.get("content", "")).strip()
+                if turn.get("role") == "assistant" and INCOMPLETE_MOOD_TAG_RE.match(content):
+                    continue
+                self._drawer.append_chat_message(turn.get("role", "user"), content)
             self._drawer.load_config(self.cfg)
             self._drawer.set_autostart_state(is_autostart_enabled())
-            self._drawer.set_ai_mode(bool(self.store.effective_api_key()), self.cfg.model)
+            self._drawer.set_ai_mode(
+                is_api_configured(self.cfg.api_base_url, self.store.effective_api_key()),
+                infer_default_model(self.cfg.api_base_url, self.cfg.model),
+            )
             accs = resolve_accessories(self.cfg.accessories, self.cfg.accessory)
             self._drawer.highlight_accessories([a.value for a in accs])
             self._drawer.highlight_mood(self.animator.mood.value)
@@ -300,7 +312,10 @@ class LunarVowController:
         if self._drawer is not None:
             self._drawer.highlight_accessories([a.value for a in accs])
             self._drawer.load_config(cfg)
-            self._drawer.set_ai_mode(bool(self.store.effective_api_key()), cfg.model)
+            self._drawer.set_ai_mode(
+                is_api_configured(cfg.api_base_url, self.store.effective_api_key()),
+                infer_default_model(cfg.api_base_url, cfg.model),
+            )
             self._sync_drawer_modes()
 
     def _handle_scale_changed(self, scale: float) -> None:
@@ -530,8 +545,18 @@ class LunarVowController:
             self.animator.set_locked_mood(None)
 
     def _save_config(self, patch: dict) -> None:
-        cfg = self.store.update_config(**patch)
+        clean_patch = dict(patch)
+        raw_url = str(clean_patch.get("api_base_url", self.cfg.api_base_url) or "").strip()
+        if raw_url:
+            raw_model = str(clean_patch.get("model", "") or "").strip()
+            inferred = infer_default_model(raw_url, raw_model)
+            if inferred:
+                clean_patch["model"] = inferred
+                clean_patch["vision_model"] = inferred
+        cfg = self.store.update_config(**clean_patch)
         self._apply_config(cfg)
+        if self._drawer is not None:
+            self._drawer.load_config(cfg, force_api=True)
         if cfg.tts_mode != "gpu":
             self.voices.unload_gpu()
         self.audio.play_chime()
@@ -867,16 +892,20 @@ class LunarVowController:
             self._drawer.highlight_mood(mood.value)
 
     def _handle_test_api(self, url: str, key: str, model: str) -> None:
-        test_key = key.strip() or self.store.effective_api_key()
+        clean_url = url.strip()
+        clean_key = key.strip()
+        clean_model = model.strip()
+        if not clean_key and clean_url and clean_url == self.cfg.api_base_url.strip():
+            clean_key = self.store.effective_api_key()
         temp_cfg = replace(
             self.cfg,
-            api_base_url=url.strip() or self.cfg.api_base_url,
-            api_key=test_key,
-            model=model.strip() or self.cfg.model,
+            api_base_url=clean_url,
+            api_key=clean_key,
+            model=clean_model,
         )
 
         def _worker() -> None:
-            ok, msg = self.brain.test_connection(temp_cfg, test_key)
+            ok, msg = self.brain.test_connection(temp_cfg, clean_key)
             self.bus.api_test_finished.emit(ok, msg)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -884,6 +913,50 @@ class LunarVowController:
     def _on_api_test_finished(self, ok: bool, msg: str) -> None:
         if self._drawer is not None:
             self._drawer.set_api_test_result(ok, msg)
+
+    def _handle_fetch_models(self, url: str, key: str) -> None:
+        clean_url = url.strip()
+        clean_key = key.strip()
+        if not clean_key and clean_url and clean_url == self.cfg.api_base_url.strip():
+            clean_key = self.store.effective_api_key()
+        self._models_fetch_seq += 1
+        seq = self._models_fetch_seq
+
+        def _worker() -> None:
+            ok, models, msg = self.brain.list_models(clean_url, clean_key)
+            self.bus.api_models_fetched.emit(seq, ok, models, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_api_models_fetched(self, seq: int, ok: bool, models: object, msg: str) -> None:
+        if seq != self._models_fetch_seq:
+            return
+        if self._drawer is not None:
+            self._drawer.set_fetched_models(ok, list(models) if isinstance(models, list) else [], msg)
+
+    def _open_persona_editor(self) -> None:
+        self.audio.play_swoosh()
+        if self._persona_dialog is None:
+            from ui.persona_dialog import PersonaEditorDialog
+
+            self._persona_dialog = PersonaEditorDialog(on_save_persona=self._handle_save_persona)
+        self._persona_dialog.load_prompt(self.cfg.custom_system_prompt)
+        anchor = (
+            QRectF(self._drawer.geometry())
+            if self._drawer is not None and self._drawer.isVisible()
+            else QRectF(self.pet.geometry())
+        )
+        scr = QGuiApplication.screenAt(anchor.center().toPoint()) or self.pet.screen() or QGuiApplication.primaryScreen()
+        screen = scr.availableGeometry() if scr else QRectF(0, 0, 1920, 1080)
+        self._persona_dialog.show_beside(anchor, QRectF(screen))
+
+    def _handle_save_persona(self, custom_prompt: str) -> None:
+        cfg = self.store.update_config(custom_system_prompt=custom_prompt.strip())
+        self._apply_config(cfg)
+        self.audio.play_chime()
+        self.pet.spawn_emote("✨")
+        msg = "新的人设记住啦，人类~" if custom_prompt.strip() else "恢复原本的月下啦，人类~"
+        self._speak_text_bubble(msg, PetMood.HAPPY, 2.4)
 
     def _open_drawer(self, tab_key: str) -> None:
         self.audio.play_swoosh()
@@ -912,6 +985,13 @@ class LunarVowController:
     def _on_chat_reply_ready(self, reply: ChatReply) -> None:
         if self._drawer is not None:
             self._drawer.append_chat_message("assistant", reply.text)
+            effective_model = infer_default_model(self.cfg.api_base_url, self.cfg.model)
+            configured = is_api_configured(self.cfg.api_base_url, self.store.effective_api_key())
+            if reply.error:
+                self._drawer.set_ai_mode(configured, effective_model, error_hint=reply.error)
+                self._drawer.set_api_test_result(False, f"最近一次调用失败：{reply.error}")
+            elif reply.source in ("llm", "vision"):
+                self._drawer.set_ai_mode(True, effective_model)
         self._refresh_bond_ui()
         self._speak_dynamic_async(reply.text, reply.mood, reply.matched_line_id)
 
@@ -1074,6 +1154,8 @@ class LunarVowController:
             self.ball.dismiss()
             if self._drawer is not None:
                 self._drawer.hide()
+            if self._persona_dialog is not None:
+                self._persona_dialog.hide()
             self.radial.hide()
         else:
             self.pet.show()
@@ -1095,6 +1177,11 @@ class LunarVowController:
             pass
         try:
             self.ball.dismiss()
+        except Exception:
+            pass
+        try:
+            if self._persona_dialog is not None:
+                self._persona_dialog.close()
         except Exception:
             pass
         try:

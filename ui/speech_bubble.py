@@ -36,6 +36,7 @@ class SpeechBubble(QWidget):
         self.setMouseTracking(True)
 
         self._full_text = ""
+        self._display_text = ""
         self._shown_chars = 0
         self._mood = PetMood.IDLE
         self._opacity = 0.0
@@ -65,16 +66,18 @@ class SpeechBubble(QWidget):
         self._hover_paused = False
         self._hover_btn = ""
         self._full_text = text.strip()
+        self._display_text = self._full_text
         self._mood = mood
         self._shown_chars = 0
         self._last_char_ts = time.time()
-        n = max(1, len(self._full_text))
-        reveal_span = max(0.8, min(duration_sec * 0.85, n * 0.055))
-        self._char_interval_ms = max(20, int((reveal_span * 1000.0) / n))
-        self._hide_at = time.time() + max(4.2, duration_sec + 2.8)
+        self._relayout()
+
+        n = max(1, len(self._display_text))
+        reveal_span = max(0.8, min(3.8, n * 0.04))
+        self._char_interval_ms = max(16, int((reveal_span * 1000.0) / n))
+        self._hide_at = time.time() + max(4.5, min(14.0, duration_sec + 3.0))
         self._opacity = 0.15
 
-        self._relayout()
         self.show()
         self.raise_()
         if not self._tick.isActive():
@@ -91,9 +94,32 @@ class SpeechBubble(QWidget):
     def _relayout(self) -> None:
         body_font = QFont("Microsoft YaHei UI", 10)
         fm = QFontMetrics(body_font)
-        text_rect = fm.boundingRect(0, 0, 268, 400, Qt.TextFlag.TextWordWrap, self._full_text)
-        w = max(246, min(338, text_rect.width() + 54))
-        h = max(108, text_rect.height() + 84)
+        max_bubble_h = 320
+        overhead_h = 82  # card padding + header row + breathing margin
+        text_rect = fm.boundingRect(0, 0, 296, 800, Qt.TextFlag.TextWordWrap, self._full_text)
+        w = max(254, min(352, text_rect.width() + 56))
+        card_inner_w = w - 40
+        exact_rect = fm.boundingRect(0, 0, card_inner_w, 1200, Qt.TextFlag.TextWordWrap, self._full_text)
+        h = max(108, exact_rect.height() + overhead_h)
+
+        display_text = self._full_text
+        if h > max_bubble_h:
+            suffix = "…（完整内容见对话匣）"
+            lo, hi = 0, len(self._full_text)
+            best = suffix
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = self._full_text[:mid].rstrip() + suffix
+                ch = fm.boundingRect(0, 0, card_inner_w, 1200, Qt.TextFlag.TextWordWrap, cand).height() + overhead_h
+                if ch <= max_bubble_h:
+                    best = cand
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            display_text = best
+            h = max_bubble_h
+
+        self._display_text = display_text
         self._target_w = w
         self._target_h = h
         self.setFixedSize(w, h)
@@ -120,10 +146,11 @@ class SpeechBubble(QWidget):
 
     def _on_tick(self) -> None:
         now = time.time()
-        if self._shown_chars < len(self._full_text):
+        total_len = len(self._display_text)
+        if self._shown_chars < total_len:
             if (now - self._last_char_ts) * 1000.0 >= self._char_interval_ms:
                 step = max(1, int(((now - self._last_char_ts) * 1000.0) / self._char_interval_ms))
-                self._shown_chars = min(len(self._full_text), self._shown_chars + step)
+                self._shown_chars = min(total_len, self._shown_chars + step)
                 self._last_char_ts = now
 
         if now < self._hide_at or self._hover_paused:
@@ -260,7 +287,7 @@ class SpeechBubble(QWidget):
         # Body dialogue text (typewriter)
         painter.setPen(TEXT_PRIMARY)
         painter.setFont(QFont("Microsoft YaHei UI", 10))
-        visible = self._full_text[: self._shown_chars]
+        visible = self._display_text[: self._shown_chars]
         painter.drawText(
             QRectF(card.left() + 16, card.top() + 36, card.width() - 32, card.height() - 42),
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,

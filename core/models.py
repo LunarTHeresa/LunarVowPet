@@ -105,6 +105,7 @@ class AppConfig:
     hourly_chime_enabled: bool = False
     voice_cooldown_sec: int = 60
     facing_left: bool = False
+    custom_system_prompt: str = ""
     has_api_key: bool = False
 
 
@@ -178,3 +179,4 @@ class ChatReply:
     text: str
     matched_line_id: Optional[str] = None
     source: str = "offline"
+    error: str = ""

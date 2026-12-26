@@ -463,9 +463,16 @@ class ChibiRigRenderer:
         pivot_y = sr.bottom() + pose.offset_y * (sr.height() / 350.0)
 
         painter.save()
-        painter.translate(pivot_x, pivot_y)
+        if abs(pose.air_tilt_deg) > 1e-3:
+            mid_y = sr.bottom() - sr.height() * 0.46 + pose.offset_y * (sr.height() / 350.0)
+            painter.translate(pivot_x, mid_y)
+            painter.rotate(pose.air_tilt_deg)
+            painter.translate(0.0, pivot_y - mid_y)
+        else:
+            painter.translate(pivot_x, pivot_y)
         # Screen-space pendulum tilt applied cleanly BEFORE horizontal flip so facing_left never reverses inertia!
-        painter.rotate(pose.rotation_deg)
+        if abs(pose.rotation_deg) > 1e-3:
+            painter.rotate(pose.rotation_deg)
 
         twirl = pose.twirl_scale_x
         if abs(twirl) < 0.14:

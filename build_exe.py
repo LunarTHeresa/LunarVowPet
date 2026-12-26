@@ -12,7 +12,7 @@ import zipfile
 from typing import List, Tuple
 
 ROOT = pathlib.Path(__file__).resolve().parent
-VERSION = "v1.0.0"
+VERSION = "v1.0.1"
 APP_NAME = "LunarVowPet"
 ONEFILE_NAME = f"LunarVowPet-Windows-x64-{VERSION}"
 PORTABLE_ZIP_NAME = f"LunarVowPet-Windows-x64-{VERSION}-portable.zip"
@@ -46,6 +46,7 @@ HIDDEN_IMPORTS: Tuple[str, ...] = (
     "edge_tts",
     "httpx",
     "ui.drawer",
+    "ui.persona_dialog",
 )
 
 EXCLUDE_MODULES: Tuple[str, ...] = (

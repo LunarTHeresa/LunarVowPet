@@ -180,6 +180,58 @@ class VfxEngine:
         self._emotes.append(ComicEmote(symbol=symbol, x=cx, y=cy, age=0.0, life=life))
         self._emotes = self._emotes[-4:]
 
+    def spawn_throw_trail(self, cx: float, cy: float, vx: float, vy: float) -> None:
+        """Spawn soft rose-petal & gold sparkle ribbon behind an airborne throw."""
+        s = self._scale
+        trail_x = cx - max(-36.0, min(36.0, vx * 0.04)) * s
+        trail_y = cy - max(-36.0, min(36.0, vy * 0.04)) * s
+        for kind in ("petal", "spark"):
+            self._particles.append(
+                Particle(
+                    kind=kind,
+                    layer=0,
+                    x=trail_x + random.uniform(-16.0, 16.0) * s,
+                    y=trail_y + random.uniform(-16.0, 16.0) * s,
+                    vx=-vx * 0.08 + random.uniform(-24.0, 24.0),
+                    vy=-vy * 0.08 + random.uniform(-18.0, 18.0),
+                    size=random.uniform(0.50, 0.86),
+                    angle=random.uniform(0, 360),
+                    spin=random.uniform(-110, 110),
+                    phase=random.uniform(0, math.tau),
+                    age=0.0,
+                    life=random.uniform(0.45, 0.85),
+                )
+            )
+        if len(self._particles) > 64:
+            self._particles = self._particles[-64:]
+
+    def spawn_bounce_burst(self, cx: float, cy: float, wall: bool = False) -> None:
+        """Spawn crisp sparkle ring & comic emote upon airborne launch or rebound."""
+        cap = max(4, int(8 * self._budget_scale()))
+        for i in range(cap):
+            ang = (i / cap) * math.tau + random.uniform(-0.2, 0.2)
+            spd = random.uniform(45.0, 115.0)
+            self._particles.append(
+                Particle(
+                    kind="spark" if i % 2 == 0 else "petal",
+                    layer=1,
+                    x=cx,
+                    y=cy,
+                    vx=math.cos(ang) * spd,
+                    vy=math.sin(ang) * spd,
+                    size=random.uniform(0.55, 0.92),
+                    angle=random.uniform(0, 360),
+                    spin=random.uniform(-120, 120),
+                    phase=random.uniform(0, math.tau),
+                    age=0.0,
+                    life=random.uniform(0.50, 0.95),
+                )
+            )
+        s = self._scale
+        emote_x = min(self._w - 30.0 * s, self._w * 0.5 + 70.0 * s)
+        emote_y = min(max(38.0 * s, cy - 72.0 * s), self._h * 0.24)
+        self.spawn_emote("！？" if wall else "✨", emote_x, emote_y, life=1.35)
+
     def spawn_snack(self, kind: str, cx: float, cy: float, life: float = 3.2) -> None:
         self._snack = SnackProp(kind=kind, x=cx, y=cy, age=0.0, life=life)
         self.spawn_headpat_burst(cx, cy - 6.0 * self._scale)

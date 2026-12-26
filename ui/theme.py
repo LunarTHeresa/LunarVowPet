@@ -130,7 +130,7 @@ QWidget {
     font-family: "Microsoft YaHei UI", "PingFang SC", sans-serif;
     font-size: 13px;
 }
-QLineEdit, QComboBox, QSpinBox {
+QLineEdit, QPlainTextEdit, QComboBox, QSpinBox {
     background-color: rgba(44, 18, 38, 215);
     border: 1px solid rgba(238, 66, 108, 155);
     border-radius: 10px;
@@ -138,14 +138,24 @@ QLineEdit, QComboBox, QSpinBox {
     color: #FFF4F8;
     selection-background-color: #E8305C;
 }
-QLineEdit:focus, QComboBox:focus {
+QPlainTextEdit {
+    padding: 8px 10px;
+}
+QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus {
     border: 1px solid #F5CE8A;
+}
+QComboBox QLineEdit {
+    background: transparent;
+    border: none;
+    padding: 0px;
+    color: #FFF4F8;
 }
 QComboBox QAbstractItemView {
     background-color: #1F0B1C;
     border: 1px solid #E8305C;
     selection-background-color: #AD1842;
     color: #FFF4F8;
+    outline: 0px;
 }
 QPushButton {
     background-color: rgba(188, 30, 74, 215);

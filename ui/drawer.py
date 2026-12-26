@@ -28,6 +28,12 @@ from PyQt6.QtWidgets import (
 
 from core.models import AccessoryId, AppConfig, BondState, FocusState, PerfMode, PetMood, VoiceLine
 from core.paths import RESOURCE_ROOT
+from services.persona_brain import (
+    PROVIDER_PRESETS,
+    infer_default_model,
+    is_local_endpoint,
+    match_provider_preset,
+)
 from ui.theme import ACCENT_GOLD, ACCENT_ROSE, GOTHIC_QSS, disable_win11_dwm_frame, enforce_fixed_widget_size, paint_gothic_card
 
 
@@ -133,6 +139,8 @@ class CompanionDrawer(QWidget):
         on_stop_voice: Optional[Callable[[], None]] = None,
         on_set_autostart: Optional[Callable[[bool], None]] = None,
         on_daily_checkin: Optional[Callable[[], None]] = None,
+        on_fetch_models: Optional[Callable[[str, str], None]] = None,
+        on_open_persona: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(None)
         self._on_send_chat = on_send_chat
@@ -158,6 +166,8 @@ class CompanionDrawer(QWidget):
         self._on_stop_voice = on_stop_voice
         self._on_set_autostart = on_set_autostart
         self._on_daily_checkin = on_daily_checkin
+        self._on_fetch_models = on_fetch_models
+        self._on_open_persona = on_open_persona
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -189,6 +199,12 @@ class CompanionDrawer(QWidget):
         self._focus_active_flag = False
         self._gallery_filter = "all"
         self._focus_minutes = 25
+        self._last_loaded_api: tuple[str, str, str] = ("", "", "")
+        self._last_auto_fetch_key: tuple[str, str] = ("", "")
+        self._auto_fetch_timer = QTimer(self)
+        self._auto_fetch_timer.setSingleShot(True)
+        self._auto_fetch_timer.setInterval(800)
+        self._auto_fetch_timer.timeout.connect(self._on_auto_fetch_timeout)
 
         self._build_ui()
         self.hide()
@@ -284,15 +300,24 @@ class CompanionDrawer(QWidget):
         )
         mode_row.addWidget(self._ai_badge, 1)
 
-        cfg_jump = QPushButton("⚙ 配置AI")
+        self._chat_persona_btn = QPushButton("✎ 人设")
+        self._chat_persona_btn.setObjectName("GhostBtn")
+        self._chat_persona_btn.setToolTip("编辑 AI 角色设定与说话风格")
+        self._chat_persona_btn.setStyleSheet("padding: 4px 7px; font-size: 11px;")
+        self._chat_persona_btn.clicked.connect(lambda: self._on_open_persona and self._on_open_persona())
+        mode_row.addWidget(self._chat_persona_btn)
+
+        cfg_jump = QPushButton("⚙ AI")
         cfg_jump.setObjectName("GhostBtn")
-        cfg_jump.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        cfg_jump.setToolTip("前往 AI 接口与模型设置")
+        cfg_jump.setStyleSheet("padding: 4px 7px; font-size: 11px;")
         cfg_jump.clicked.connect(lambda: self.switch_tab("settings"))
         mode_row.addWidget(cfg_jump)
 
-        clr_btn = QPushButton("🗑 清空")
+        clr_btn = QPushButton("🗑")
         clr_btn.setObjectName("GhostBtn")
-        clr_btn.setStyleSheet("padding: 4px 8px; font-size: 11px;")
+        clr_btn.setToolTip("清空对话记录")
+        clr_btn.setStyleSheet("padding: 4px 7px; font-size: 11px;")
         clr_btn.clicked.connect(self._handle_clear_chat_click)
         mode_row.addWidget(clr_btn)
         lay.addLayout(mode_row)
@@ -606,10 +631,19 @@ class CompanionDrawer(QWidget):
     def highlight_accessory(self, aid: str) -> None:
         self.highlight_accessories([aid] if aid not in ("", "none", "auto") else [])
 
-    def set_ai_mode(self, connected: bool, model: str = "") -> None:
-        if connected:
+    def set_ai_mode(self, connected: bool, model: str = "", error_hint: str = "") -> None:
+        if connected and error_hint:
+            short = error_hint if len(error_hint) <= 18 else error_hint[:17] + "…"
+            self._ai_badge.setText(f"⚠ 云端异常（{short}）· 暂用离线")
+            self._ai_badge.setToolTip(error_hint)
+            self._ai_badge.setStyleSheet(
+                "background: rgba(88, 34, 24, 215); border: 1px solid rgba(255, 168, 128, 165); "
+                "border-radius: 9px; padding: 4px 9px; font-size: 11px; color: #FFD8C4;"
+            )
+        elif connected:
             m = model or "Cloud AI"
             self._ai_badge.setText(f"✦ 云端AI已连接 · {m}")
+            self._ai_badge.setToolTip(f"当前已连接模型：{m}")
             self._ai_badge.setStyleSheet(
                 "background: rgba(34, 62, 48, 210); border: 1px solid rgba(130, 236, 178, 150); "
                 "border-radius: 9px; padding: 4px 9px; font-size: 11px; color: #D8FFE6;"
@@ -617,6 +651,7 @@ class CompanionDrawer(QWidget):
         else:
             total = len(self._all_gallery_lines) or 52
             self._ai_badge.setText(f"✦ {total}条原声离线模式 · 纯本地零联网")
+            self._ai_badge.setToolTip("填写 API 配置并保存后即可切换为在线大模型对话")
             self._ai_badge.setStyleSheet(
                 "background: rgba(52, 18, 42, 200); border: 1px solid rgba(245, 206, 138, 120); "
                 "border-radius: 9px; padding: 4px 9px; font-size: 11px; color: #FFE0A6;"
@@ -640,6 +675,7 @@ class CompanionDrawer(QWidget):
 
         lbl = QLabel(("你：" if is_user else "月下：") + text)
         lbl.setWordWrap(True)
+        lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lbl.setStyleSheet("border: none; background: transparent; font-size: 12px;")
         fl.addWidget(lbl, 1)
 
@@ -1143,21 +1179,47 @@ class CompanionDrawer(QWidget):
             self._cooldown_combo.addItem(label, secs)
         lay.addWidget(self._cooldown_combo)
 
+        lay.addWidget(QLabel("AI 服务商（支持主流模型与兼容接口）"))
+        self._provider_combo = QComboBox()
+        for preset in PROVIDER_PRESETS:
+            self._provider_combo.addItem(preset.label, preset.key)
+        self._provider_combo.currentIndexChanged.connect(self._on_provider_selected)
+        lay.addWidget(self._provider_combo)
+
         lay.addWidget(QLabel("AI 接口地址（留空纯离线）"))
         self._api_url = QLineEdit()
-        self._api_url.setPlaceholderText("留空则纯离线运行，不请求外部 API")
+        self._api_url.setPlaceholderText("如 https://api.deepseek.com（留空则纯离线）")
+        self._api_url.textChanged.connect(lambda _t: self._schedule_auto_fetch(False))
+        self._api_url.editingFinished.connect(lambda: self._schedule_auto_fetch(False))
         lay.addWidget(self._api_url)
 
-        lay.addWidget(QLabel("API Key (留空则使用本地原声人格)"))
+        lay.addWidget(QLabel("API Key (Ollama 等本地模型可留空)"))
         self._api_key = QLineEdit()
         self._api_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self._api_key.setPlaceholderText("sk-...")
+        self._api_key.setPlaceholderText("sk-...（粘贴后自动读取可用模型）")
+        self._api_key.textChanged.connect(lambda _t: self._schedule_auto_fetch(False))
+        self._api_key.editingFinished.connect(lambda: self._schedule_auto_fetch(False))
         lay.addWidget(self._api_key)
 
-        lay.addWidget(QLabel("对话与识屏模型"))
-        self._api_model = QLineEdit()
-        self._api_model.setPlaceholderText("可选，如 gpt-4o-mini")
-        lay.addWidget(self._api_model)
+        lay.addWidget(QLabel("对话与识屏模型（填入地址与 Key 自动拉取）"))
+        model_row = QHBoxLayout()
+        model_row.setSpacing(6)
+        self._api_model = QComboBox()
+        self._api_model.setEditable(True)
+        self._api_model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._api_model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._api_model.setMinimumContentsLength(14)
+        if self._api_model.lineEdit() is not None:
+            self._api_model.lineEdit().setPlaceholderText("粘贴 API Key 后自动拉取实时模型，也可手动输入")
+        model_row.addWidget(self._api_model, 1)
+
+        self._fetch_models_btn = QPushButton("🔄 获取")
+        self._fetch_models_btn.setObjectName("GhostBtn")
+        self._fetch_models_btn.setStyleSheet("padding: 6px 10px; font-size: 11px;")
+        self._fetch_models_btn.setToolTip("从当前 API 接口自动获取可用模型列表")
+        self._fetch_models_btn.clicked.connect(lambda: self._emit_fetch_models(auto=False))
+        model_row.addWidget(self._fetch_models_btn)
+        lay.addLayout(model_row)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
@@ -1170,6 +1232,12 @@ class CompanionDrawer(QWidget):
         save_btn.clicked.connect(self._emit_save)
         btn_row.addWidget(save_btn, 1)
         lay.addLayout(btn_row)
+
+        self._persona_btn = QPushButton("✎ 编辑角色设定（当前：默认月下人设）")
+        self._persona_btn.setObjectName("GhostBtn")
+        self._persona_btn.setStyleSheet("padding: 6px 10px; font-size: 12px;")
+        self._persona_btn.clicked.connect(lambda: self._on_open_persona and self._on_open_persona())
+        lay.addWidget(self._persona_btn)
 
         self._api_test_status = QLabel("")
         self._api_test_status.setWordWrap(True)
@@ -1184,6 +1252,11 @@ class CompanionDrawer(QWidget):
         scroll = self._make_transparent_scroll(body)
         outer.addWidget(scroll, 1)
         return page
+
+    def set_persona_status(self, is_custom: bool) -> None:
+        if hasattr(self, "_persona_btn"):
+            tag = "已自定义人设" if is_custom else "默认月下人设"
+            self._persona_btn.setText(f"✎ 编辑角色设定（当前：{tag}）")
 
     def set_autostart_state(self, enabled: bool) -> None:
         self._chk_autostart.setChecked(bool(enabled))
@@ -1202,7 +1275,130 @@ class CompanionDrawer(QWidget):
         self._highlight_size_buttons(val)
         self._on_scale_preview(val / 100.0)
 
-    def load_config(self, cfg: AppConfig) -> None:
+    @staticmethod
+    def _is_mismatched_preset_model(model: str, base_url: str) -> bool:
+        clean_m = (model or "").strip()
+        if not clean_m or not (base_url or "").strip():
+            return False
+        cur_preset = match_provider_preset(base_url)
+        if cur_preset.key == "custom":
+            return False
+        for p in PROVIDER_PRESETS:
+            if p.key != cur_preset.key and clean_m in p.fallback_models:
+                return clean_m not in cur_preset.fallback_models
+        return False
+
+    def _populate_model_choices(self, models: List[str], desired_model: Optional[str] = None, prefer_first: bool = False) -> None:
+        url = self._api_url.text().strip()
+        cur = (self._api_model.currentText() if desired_model is None else desired_model).strip()
+        if self._is_mismatched_preset_model(cur, url):
+            cur = ""
+
+        deduped: List[str] = []
+        seen = set()
+        for m in models:
+            s = str(m or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                deduped.append(s)
+
+        self._api_model.blockSignals(True)
+        self._api_model.clear()
+        for m in deduped:
+            self._api_model.addItem(m)
+
+        if prefer_first and deduped and cur not in deduped:
+            self._api_model.setCurrentIndex(0)
+        elif cur and cur in deduped:
+            self._api_model.setCurrentIndex(deduped.index(cur))
+        elif cur:
+            self._api_model.setEditText(cur)
+        elif deduped:
+            self._api_model.setCurrentIndex(0)
+        else:
+            self._api_model.setEditText("")
+        self._api_model.blockSignals(False)
+
+    def _sync_provider_combo_to_url(self, url: str) -> None:
+        preset = match_provider_preset(url)
+        self._provider_combo.blockSignals(True)
+        for idx in range(self._provider_combo.count()):
+            if self._provider_combo.itemData(idx) == preset.key:
+                self._provider_combo.setCurrentIndex(idx)
+                break
+        self._provider_combo.blockSignals(False)
+
+    def _on_provider_selected(self, idx: int) -> None:
+        pkey = str(self._provider_combo.itemData(idx) or "custom")
+        preset = match_provider_preset("", key=pkey)
+        if pkey == "custom":
+            self._api_key.setPlaceholderText("sk-...（粘贴后自动读取可用模型）")
+            self._api_test_status.setStyleSheet("color: #EAD0DC; font-size: 11px;")
+            self._api_test_status.setText("已选自定义接口：填入兼容地址与 Key 后将自动从接口拉取模型。")
+            return
+
+        self._api_url.blockSignals(True)
+        self._api_url.setText(preset.base_url)
+        self._api_url.blockSignals(False)
+        # Keep model box empty until live /models fetch succeeds so hardcoded names never masquerade as fetched models
+        self._populate_model_choices([], desired_model="")
+        if preset.requires_key:
+            self._api_key.setPlaceholderText("sk-...（粘贴后自动拉取实时模型）")
+        else:
+            self._api_key.setPlaceholderText("本地 Ollama 无需填写 API Key")
+
+        self._last_auto_fetch_key = ("", "")
+        has_key_or_local = bool(self._api_key.text().strip()) or not preset.requires_key
+        if has_key_or_local and self._on_fetch_models is not None:
+            self._schedule_auto_fetch(immediate=True)
+        else:
+            self._api_test_status.setStyleSheet("color: #FFE0A6; font-size: 11px;")
+            self._api_test_status.setText(f"已填入 {preset.label} 接口地址，粘贴 API Key 后自动拉取实时模型列表。")
+
+    def _schedule_auto_fetch(self, immediate: bool = False) -> None:
+        url = self._api_url.text().strip()
+        key = self._api_key.text().strip()
+        self._sync_provider_combo_to_url(url)
+        looks_valid_url = bool(url) and ("." in url or "localhost" in url.lower())
+        has_auth = len(key) >= 8 or is_local_endpoint(url)
+        if looks_valid_url and has_auth and self._on_fetch_models is not None:
+            if (url, key) != self._last_auto_fetch_key:
+                self._auto_fetch_timer.start(80 if immediate else 550)
+        else:
+            self._auto_fetch_timer.stop()
+
+    def _on_auto_fetch_timeout(self) -> None:
+        self._emit_fetch_models(auto=True)
+
+    def _emit_fetch_models(self, auto: bool = False) -> None:
+        url = self._api_url.text().strip()
+        key = self._api_key.text().strip()
+        if not url:
+            if not auto:
+                self.set_api_test_result(False, "请先填写 API 接口地址或选择服务商预设。")
+            return
+        if auto and (url, key) == self._last_auto_fetch_key:
+            return
+        if self._on_fetch_models is None:
+            return
+        self._last_auto_fetch_key = (url, key)
+        self._fetch_models_btn.setEnabled(False)
+        self._fetch_models_btn.setText("⏳")
+        self._api_test_status.setStyleSheet("color: #FFE0A6; font-size: 11px;")
+        self._api_test_status.setText("⏳ 正在从接口实时读取可用模型列表...")
+        self._on_fetch_models(url, key)
+
+    def set_fetched_models(self, ok: bool, models: List[str], msg: str) -> None:
+        self._fetch_models_btn.setEnabled(True)
+        self._fetch_models_btn.setText("🔄 获取")
+        if models:
+            # On live success, replace stale/retired text with the server's real models
+            self._populate_model_choices(list(models), prefer_first=bool(ok))
+        color = "#9CF2C4" if ok else ("#FFE0A6" if models else "#FF96A8")
+        self._api_test_status.setStyleSheet(f"color: {color}; font-size: 11px;")
+        self._api_test_status.setText(msg)
+
+    def load_config(self, cfg: AppConfig, force_api: bool = False) -> None:
         self.sync_scale(cfg.scale)
         vol_pct = int(round(cfg.volume * 100))
         self._vol_lbl.setText(f"语音与音效音量：{vol_pct}%")
@@ -1234,12 +1430,30 @@ class CompanionDrawer(QWidget):
             if self._cooldown_combo.itemData(idx) == cfg.voice_cooldown_sec:
                 self._cooldown_combo.setCurrentIndex(idx)
 
-        if not self._api_url.hasFocus():
+        new_api = (cfg.api_base_url, cfg.api_key, cfg.model)
+        raw_url_changed = new_api[0] != self._last_loaded_api[0]
+        url_changed = force_api or (not self._api_url.hasFocus() and raw_url_changed)
+        if url_changed:
+            self._api_url.blockSignals(True)
             self._api_url.setText(cfg.api_base_url)
-        if not self._api_key.hasFocus():
+            self._api_url.blockSignals(False)
+            self._sync_provider_combo_to_url(cfg.api_base_url)
+        if force_api or (not self._api_key.hasFocus() and new_api[1] != self._last_loaded_api[1]):
+            self._api_key.blockSignals(True)
             self._api_key.setText(cfg.api_key)
-        if not self._api_model.hasFocus():
-            self._api_model.setText(cfg.model)
+            self._api_key.blockSignals(False)
+        model_focused = self._api_model.hasFocus() or (
+            self._api_model.lineEdit() is not None and self._api_model.lineEdit().hasFocus()
+        )
+        if force_api or (not model_focused and (new_api[2] != self._last_loaded_api[2] or raw_url_changed)):
+            choices: List[str] = []
+            if not raw_url_changed and self._api_model.count() > 0:
+                choices = [self._api_model.itemText(i) for i in range(self._api_model.count())]
+            if cfg.model and cfg.model not in choices:
+                choices.insert(0, cfg.model)
+            self._populate_model_choices(choices, desired_model=cfg.model)
+        self._last_loaded_api = new_api
+        self.set_persona_status(bool((getattr(cfg, "custom_system_prompt", "") or "").strip()))
 
     def update_metrics(self, rss_mb: float, cpu_pct: float, fps: int, gpu_active: bool) -> None:
         vram_note = "按需克隆中" if gpu_active else "0 MB"
@@ -1252,7 +1466,7 @@ class CompanionDrawer(QWidget):
             self._on_test_api(
                 self._api_url.text().strip(),
                 self._api_key.text().strip(),
-                self._api_model.text().strip(),
+                self._api_model.currentText().strip(),
             )
 
     def set_api_test_result(self, ok: bool, msg: str) -> None:
@@ -1263,6 +1477,13 @@ class CompanionDrawer(QWidget):
         if self._on_set_autostart:
             self._on_set_autostart(self._chk_autostart.isChecked())
         cd_val = self._cooldown_combo.currentData()
+        raw_url = self._api_url.text().strip()
+        raw_key = self._api_key.text().strip()
+        raw_model = self._api_model.currentText().strip()
+        if raw_url and not raw_model:
+            raw_model = infer_default_model(raw_url, raw_model)
+            if raw_model:
+                self._api_model.setEditText(raw_model)
         self._on_save_config(
             {
                 "scale": round(self._scale_slider.value() / 100.0, 2),
@@ -1280,12 +1501,18 @@ class CompanionDrawer(QWidget):
                 "voice_cooldown_sec": int(60 if cd_val is None else cd_val),
                 "perf_mode": self._perf_combo.currentData(),
                 "tts_mode": self._tts_combo.currentData(),
-                "api_base_url": self._api_url.text().strip(),
-                "api_key": self._api_key.text().strip(),
-                "model": self._api_model.text().strip(),
-                "vision_model": self._api_model.text().strip(),
+                "api_base_url": raw_url,
+                "api_key": raw_key,
+                "model": raw_model,
+                "vision_model": raw_model,
             }
         )
+        if raw_url and (raw_key or is_local_endpoint(raw_url)):
+            self.set_api_test_result(True, f"✦ 已保存并生效（模型：{raw_model or '默认'}）")
+        elif raw_url and not raw_key:
+            self.set_api_test_result(False, "✦ 已保存配置，但未填写 API Key（当前仍为本地离线模式）")
+        else:
+            self.set_api_test_result(True, "✦ 已保存配置（当前为纯本地离线模式）")
 
     def switch_tab(self, key: str) -> None:
         order = {"chat": 0, "cute": 1, "focus": 2, "gallery": 3, "settings": 4}

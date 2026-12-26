@@ -131,6 +131,7 @@ class RenderPose:
     is_waltzing: bool = False
     shadow_scale: float = 1.0
     shadow_alpha: float = 0.34
+    air_tilt_deg: float = 0.0
 
 
 class PetAnimator:
@@ -166,6 +167,9 @@ class PetAnimator:
         self._drag_inertia = 0.0
 
         self._dragging = False
+        self._airborne = False
+        self._air_vx = 0.0
+        self._air_vy = 0.0
         self._perching = False
         self._edge_peeking = False
         self._edge_peek_dir = -1
@@ -265,9 +269,14 @@ class PetAnimator:
         return bool(self._action_kind) and self._action_elapsed < self._action_dur
 
     @property
+    def is_airborne(self) -> bool:
+        return self._airborne
+
+    @property
     def is_active_motion(self) -> bool:
         return (
             self._dragging
+            or self._airborne
             or self._blend < 0.99
             or abs(self._squash) > 0.004
             or abs(self._tilt) > 0.25
@@ -300,7 +309,7 @@ class PetAnimator:
         self._action_dur = 0.0
 
     def clear_special_states(self) -> None:
-        """Reset transient Blood Moon / eating / perching / edge-peek / lock flags for clean switching."""
+        """Reset transient Blood Moon / eating / perching / edge-peek / airborne / lock flags for clean switching."""
         self._blood_moon_until = 0.0
         self._eating_until = 0.0
         self._cheer_until = 0.0
@@ -310,6 +319,9 @@ class PetAnimator:
         self._perching = False
         self._edge_peeking = False
         self._dragging = False
+        self._airborne = False
+        self._air_vx = 0.0
+        self._air_vy = 0.0
         self._target_tilt = 0.0
         self._locked_mood = None
 
@@ -324,10 +336,14 @@ class PetAnimator:
         return self._locked_mood
 
     def land_impact(self) -> None:
-        """Trigger cute squash-and-stretch bounce upon physics landing."""
-        self._squash_vel = 1.85
+        """Clear airborne flight state and trigger juicy squash-and-stretch bounce upon physics landing."""
+        self._airborne = False
+        self._air_vx = 0.0
+        self._air_vy = 0.0
+        self._target_tilt = 0.0
+        self._squash_vel = 2.05
         if self._curr_mood == PetMood.DRAG:
-            self.set_mood(PetMood.HAPPY, hold_sec=2.4, force=True)
+            self.set_mood(PetMood.HAPPY, hold_sec=2.6, force=True)
 
     def trigger_typing_pulse(self) -> None:
         """Subtle joyful head-bob pulse while user types."""
@@ -340,6 +356,9 @@ class PetAnimator:
 
     def begin_drag(self) -> None:
         self._dragging = True
+        self._airborne = False
+        self._air_vx = 0.0
+        self._air_vy = 0.0
         self._perching = False
         self._edge_peeking = False
         self._dancing = False
@@ -355,14 +374,36 @@ class PetAnimator:
         self._target_tilt = max(-18.0, min(18.0, dx * 0.65))
         self._drag_inertia = max(-18.0, min(18.0, self._drag_inertia + dx * 0.45))
 
-    def begin_throw(self) -> None:
-        """Transition cleanly from dragged state to airborne throw while keeping DRAG expression until landing."""
+    def begin_throw(self, vx: float = 0.0, vy: float = 0.0) -> None:
+        """Enter dynamic mid-air flight pose with center-of-mass banking and DRAG expression until landing."""
+        self._airborne = True
         self._dragging = False
-        self._target_tilt = 0.0
-        self.set_mood(PetMood.DRAG, hold_sec=10.0, force=True)
+        self._air_vx = float(vx)
+        self._air_vy = float(vy)
+        self._target_tilt = max(-26.0, min(26.0, self._air_vx * 0.042))
+        self._squash_vel = -0.95
+        self.set_mood(PetMood.DRAG, hold_sec=12.0, force=True)
+
+    def update_airborne_velocity(self, vx: float, vy: float) -> None:
+        """Update center-of-mass bank angle continuously along the parabolic flight arc."""
+        if not self._airborne:
+            return
+        self._air_vx = float(vx)
+        self._air_vy = float(vy)
+        bank = self._air_vx * 0.042 + (self._air_vy * 0.008 if self._air_vx >= 0 else -self._air_vy * 0.008)
+        self._target_tilt = max(-26.0, min(26.0, bank))
+
+    def bounce_impact(self, wall: bool = False) -> None:
+        """Trigger elastic bounce squash and tilt kick on wall/ceiling/floor rebound."""
+        self._squash_vel = -1.35 if wall else 1.75
+        if wall:
+            self._tilt_vel += -180.0 if self._air_vx < 0 else 180.0
 
     def end_drag(self) -> None:
         self._dragging = False
+        self._airborne = False
+        self._air_vx = 0.0
+        self._air_vy = 0.0
         self._target_tilt = 0.0
         self._squash_vel = 1.45
         self.set_mood(PetMood.SHY, hold_sec=3.2, force=True)
@@ -591,6 +632,7 @@ class PetAnimator:
 
         if (
             not self._dragging
+            and not self._airborne
             and not self._perching
             and not self._edge_peeking
             and not self.is_blood_moon
@@ -622,7 +664,7 @@ class PetAnimator:
             self._target_tilt = math.sin(self._time * 3.35) * 6.5
         elif self._perching:
             self._target_tilt = math.sin(self._time * 2.6) * 2.8
-        elif not self._dragging:
+        elif not self._dragging and not self._airborne:
             self._target_tilt = 0.0
 
         k_tl, d_tl = 140.0, 13.0
@@ -668,7 +710,7 @@ class PetAnimator:
             hop_arc = max(0.0, 1.0 - math.cos(self._walk_phase * 2.0 + 0.35)) * 4.4 * self._walk_blend
         else:
             hop_arc = (abs(math.sin(walk_phase)) ** 0.85) * 7.5 if patrol_active else 0.0
-        is_drag_state = self._dragging or self._curr_mood == PetMood.DRAG
+        is_drag_state = self._dragging or self._airborne or self._curr_mood == PetMood.DRAG
         waltz_active = (not is_drag_state) and self._action_kind == "waltz" and self._action_elapsed < self._action_dur
         hug_homu_active = (not is_drag_state) and self._action_kind == "hug_homu" and self._action_elapsed < self._action_dur
         homu_blocked = (
@@ -692,14 +734,14 @@ class PetAnimator:
         dance_squash = math.cos(self._time * 13.4) * 0.025 if self.is_dancing else 0.0
         chomp = abs(math.sin(self._time * 14.0)) * 0.022 if self.is_eating else 0.0
 
-        sx = 1.0 + self._squash * 0.40 - breathe * 0.005 + voice_bounce * 0.012 + chomp + dance_squash + walk_squash
-        sy = 1.0 - self._squash * 0.50 + breathe * 0.008 + voice_bounce * 0.018 - chomp * 0.7 - dance_squash - walk_squash
+        sx = max(0.86, min(1.14, 1.0 + self._squash * 0.40 - breathe * 0.005 + voice_bounce * 0.012 + chomp + dance_squash + walk_squash))
+        sy = max(0.86, min(1.14, 1.0 - self._squash * 0.50 + breathe * 0.008 + voice_bounce * 0.018 - chomp * 0.7 - dance_squash - walk_squash))
         # Keep boots planted vertically & horizontally on floor when standing! Move breathing/look into upper body_dy!
         offset_x = math.sin(self._time * 38.0) * 1.8 if self.is_blood_moon else 0.0
         offset_y = -hop_arc - dance_hop - twirl_jump - waltz_hop
         t_body_dy = -breathe * 1.5 + self._lean_y * 1.8 - voice_bounce * 3.4 - (abs(math.sin(self._walk_phase * 2.0)) * 2.4 * self._walk_blend)
 
-        if self._curr_mood == PetMood.DRAG or self._dragging:
+        if (self._curr_mood == PetMood.DRAG or self._dragging) and not self._airborne:
             offset_y += math.sin(self._time * 7.5) * 3.5
 
         aura = min(1.0, voice_bounce * 0.85 + (0.75 if self.is_blood_moon else 0.14))
@@ -766,7 +808,24 @@ class PetAnimator:
         t_homu_squish = 0.0
         t_homu_rot = 0.0
 
-        if is_drag_state:
+        if self._airborne:
+            k_l = 0.5 + 0.5 * math.sin(t * 17.0)
+            k_r = 1.0 - k_l
+            t_arm_l = 64.0 + math.sin(t * 17.0) * 16.0
+            t_arm_r = -64.0 - math.cos(t * 17.0) * 16.0
+            t_arm_l_dx = -4.0
+            t_arm_r_dx = 4.0
+            t_leg_l = 10.0 + k_l * 22.0
+            t_leg_r = -10.0 - k_r * 22.0
+            t_leg_l_dy = -k_l * 8.0
+            t_leg_r_dy = -k_r * 8.0
+            t_leg_l_sy = 1.0 - k_l * 0.12
+            t_leg_r_sy = 1.0 - k_r * 0.12
+            t_tail_l = 18.0 + abs(math.sin(t * 13.0)) * 9.0
+            t_tail_r = -18.0 - abs(math.cos(t * 13.0)) * 9.0
+            t_torso_rot = max(-10.0, min(10.0, self._tilt * 0.25))
+            t_skirt_rot = max(-14.0, min(14.0, -self._tilt * 0.25 + self._air_vy * 0.012))
+        elif is_drag_state:
             k_l = 0.5 + 0.5 * math.sin(t * 15.0)
             k_r = 1.0 - k_l
             t_arm_l = 52.0 + math.sin(t * 14.0) * 10.0
@@ -1063,7 +1122,7 @@ class PetAnimator:
         leg_left_deg = self._leg_l
         leg_right_deg = self._leg_r
 
-        if self._edge_peeking:
+        if self._edge_peeking or self._airborne:
             shadow_scale = 0.0
             shadow_alpha = 0.0
         elif self._dragging:
@@ -1082,7 +1141,8 @@ class PetAnimator:
             offset_y=offset_y,
             scale_x=sx,
             scale_y=sy,
-            rotation_deg=self._tilt,
+            rotation_deg=0.0 if self._airborne else self._tilt,
+            air_tilt_deg=self._tilt if self._airborne else 0.0,
             aura_energy=aura,
             time_sec=self._time,
             lean_x=self._lean_x,

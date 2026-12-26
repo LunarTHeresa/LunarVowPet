@@ -7,7 +7,8 @@ import math
 import os
 import random
 import time
-from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
+from collections import deque
+from typing import TYPE_CHECKING, Callable, Deque, List, Optional, Sequence, Tuple
 
 import win32gui
 from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
@@ -132,8 +133,11 @@ class PetWindow(QWidget):
         self._drag_last_ts = time.perf_counter()
         self._drag_vx = 0.0
         self._drag_vy = 0.0
+        self._drag_samples: Deque[Tuple[float, float, float]] = deque(maxlen=12)
         self._physics_active = False
         self._physics_reason = ""
+        self._throw_geo = None
+        self._last_throw_trail_ts = 0.0
         self._vel_x = 0.0
         self._vel_y = 0.0
         self._pos_fx = 0.0
@@ -702,11 +706,13 @@ class PetWindow(QWidget):
             self._on_peek_return()
 
     def _update_adaptive_interval(self) -> None:
+        if self._drag_active or self._physics_active:
+            if self._render_timer.interval() != 16:
+                self._render_timer.setInterval(16)
+            return
         idle_sec = get_idle_seconds()
         active = (
             self._hovered
-            or self._drag_active
-            or self._physics_active
             or self._toy_mode
             or (self._ball is not None and self._ball.isVisible())
             or self._animator.is_active_motion
@@ -779,40 +785,80 @@ class PetWindow(QWidget):
                         self._physics_reason = "unperch"
                         self._physics_active = True
 
-        if self._physics_active and geo is not None and not self._drag_active:
-            self._vel_y += 1850.0 * dt
+        if self._physics_active and (self._throw_geo is not None or geo is not None) and not self._drag_active:
+            pgeo = self._throw_geo or geo
+            sr_p = self._sprite_rect()
+            is_throw = self._physics_reason == "throw"
+            grav = 1120.0 if is_throw else 1650.0
+            self._vel_y += grav * dt
+            if is_throw:
+                self._vel_x *= math.exp(-0.35 * dt)
             nx = self._pos_fx + self._vel_x * dt
             ny = self._pos_fy + self._vel_y * dt
-            min_x = float(geo.left() - 16)
-            max_x = float(geo.right() - self.width() + 16)
-            floor_y = float(geo.bottom() - self.height() - 4)
+
+            min_x_i, max_x_i = self._walk_bounds(pgeo)
+            min_x = float(min_x_i)
+            max_x = float(max_x_i)
+            min_y = float(pgeo.top() - sr_p.top() + 8.0)
+            floor_y = float(pgeo.bottom() - self.height() - 4)
+
             if nx <= min_x:
                 nx = min_x
-                self._vel_x = abs(self._vel_x) * 0.55
-                self._facing_left = False
+                if self._vel_x < 0:
+                    self._vel_x = abs(self._vel_x) * 0.62
+                    self._facing_left = False
+                    if is_throw:
+                        self._animator.bounce_impact(wall=True)
+                        self._audio.play_swoosh()
+                        self._vfx.spawn_bounce_burst(sr_p.center().x(), sr_p.center().y(), wall=True)
             elif nx >= max_x:
                 nx = max_x
-                self._vel_x = -abs(self._vel_x) * 0.55
-                self._facing_left = True
-            if ny >= floor_y:
+                if self._vel_x > 0:
+                    self._vel_x = -abs(self._vel_x) * 0.62
+                    self._facing_left = True
+                    if is_throw:
+                        self._animator.bounce_impact(wall=True)
+                        self._audio.play_swoosh()
+                        self._vfx.spawn_bounce_burst(sr_p.center().x(), sr_p.center().y(), wall=True)
+
+            bounce_thresh = 210.0 if is_throw else 420.0
+            if ny <= min_y:
+                ny = min_y
+                if self._vel_y < 0:
+                    self._vel_y = abs(self._vel_y) * 0.45
+                    if is_throw:
+                        self._animator.bounce_impact(wall=True)
+                        self._audio.play_swoosh()
+                        self._vfx.spawn_bounce_burst(sr_p.center().x(), sr_p.top() + 36.0 * self._scale, wall=True)
+            elif ny >= floor_y:
                 ny = floor_y
-                if abs(self._vel_y) > 420.0:
-                    self._vel_y = -abs(self._vel_y) * 0.34
-                    self._vel_x *= 0.65
+                if abs(self._vel_y) > bounce_thresh:
+                    self._vel_y = -abs(self._vel_y) * 0.44
+                    self._vel_x *= 0.72
+                    if is_throw:
+                        self._animator.bounce_impact(wall=False)
+                        self._audio.play_chime()
+                        self._vfx.spawn_bounce_burst(sr_p.center().x(), sr_p.bottom() - 28.0 * self._scale, wall=False)
                 else:
                     was_reason = self._physics_reason
                     self._vel_x = 0.0
                     self._vel_y = 0.0
                     self._physics_active = False
                     self._physics_reason = ""
+                    self._throw_geo = None
                     if was_reason in ("throw", "unperch"):
                         self._audio.play_chime()
                     self._animator.land_impact()
-                    sr = self._sprite_rect()
-                    self._vfx.spawn_emote("✨", sr.center().x() + 56.0 * self._scale, sr.top() + 58.0 * self._scale)
+                    self._vfx.spawn_emote("✨", sr_p.center().x() + 56.0 * self._scale, sr_p.top() + 58.0 * self._scale)
                     if was_reason == "throw":
                         self._on_drag_end()
+
             self._move_f(nx, ny)
+            if self._physics_active and is_throw:
+                self._animator.update_airborne_velocity(self._vel_x, self._vel_y)
+                if now - self._last_throw_trail_ts >= 0.045:
+                    self._last_throw_trail_ts = now
+                    self._vfx.spawn_throw_trail(sr_p.center().x(), sr_p.center().y(), self._vel_x, self._vel_y)
             self._emit_anchor()
 
         elif self._toy_mode and geo is not None and not self._drag_active:
@@ -1120,14 +1166,18 @@ class PetWindow(QWidget):
                 return
             self._physics_active = False
             self._physics_reason = ""
+            self._throw_geo = None
             self._perch_hwnd = None
             self._drag_active = True
             self._drag_moved = False
             self._drag_vx = 0.0
             self._drag_vy = 0.0
-            self._drag_last_ts = time.perf_counter()
+            now_m = time.perf_counter()
+            self._drag_last_ts = now_m
             self._drag_press_global = event.globalPosition()
             self._drag_last_global = event.globalPosition()
+            self._drag_samples.clear()
+            self._drag_samples.append((now_m, event.globalPosition().x(), event.globalPosition().y()))
             self._drag_offset = event.globalPosition() - QPointF(self.pos())
 
     def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
@@ -1154,6 +1204,7 @@ class PetWindow(QWidget):
                 dx = gpos.x() - self._drag_last_global.x()
                 dy = gpos.y() - self._drag_last_global.y()
                 self._drag_last_global = gpos
+                self._drag_samples.append((now_t, gpos.x(), gpos.y()))
                 self._drag_vx = self._drag_vx * 0.45 + (dx / dt_m) * 0.55
                 self._drag_vy = self._drag_vy * 0.45 + (dy / dt_m) * 0.55
                 self._animator.update_drag_velocity(dx)
@@ -1194,6 +1245,23 @@ class PetWindow(QWidget):
         elif stage == 4:
             self._vfx.trigger_blood_moon(sr.center().x(), sr.center().y())
         self._on_poke(stage)
+
+    def _compute_throw_velocity(self, now_ts: Optional[float] = None) -> Tuple[float, float]:
+        """Compute smooth release velocity over the recent 0.09s drag window (0 when paused before release)."""
+        now_t = time.perf_counter() if now_ts is None else float(now_ts)
+        recent = [s for s in self._drag_samples if now_t - s[0] <= 0.09]
+        if len(recent) >= 2:
+            t0, x0, y0 = recent[0]
+            t1, x1, y1 = recent[-1]
+            span = t1 - t0
+            if span >= 0.008:
+                return (x1 - x0) / span, (y1 - y0) / span
+        if len(recent) == 1 and len(self._drag_samples) >= 2 and (now_t - self._drag_samples[-2][0]) <= 0.16:
+            t0, x0, y0 = self._drag_samples[-2]
+            t1, x1, y1 = self._drag_samples[-1]
+            span = max(0.012, t1 - t0)
+            return (x1 - x0) / span, (y1 - y0) / span
+        return 0.0, 0.0
 
     def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
         if event.button() == Qt.MouseButton.LeftButton and self._drag_active:
@@ -1244,21 +1312,28 @@ class PetWindow(QWidget):
                     self.trigger_edge_peek(side=peek_side)
                     if self._on_edge_peeked:
                         self._on_edge_peeked()
-                elif (
-                    self._gravity_enabled
-                    and screen
-                    and math.hypot(self._drag_vx, self._drag_vy) > 480.0
-                ):
-                    self._animator.begin_throw()
-                    self._vel_x = max(-950.0, min(950.0, self._drag_vx))
-                    self._vel_y = max(-850.0, min(550.0, self._drag_vy))
-                    self._physics_reason = "throw"
-                    self._physics_active = True
                 else:
-                    self._clamp_to_screen()
-                    self._animator.end_drag()
-                    self._on_drag_end()
-                    self._emit_anchor()
+                    raw_vx, raw_vy = self._compute_throw_velocity()
+                    if self._gravity_enabled and screen and math.hypot(raw_vx, raw_vy) > 260.0:
+                        vx = max(-640.0, min(640.0, raw_vx * 0.62))
+                        vy = max(-640.0, min(360.0, raw_vy * 0.62))
+                        if abs(vx) > 220.0 and vy > -180.0:
+                            vy = min(vy, -240.0)
+                        self._throw_geo = screen.availableGeometry()
+                        if abs(vx) > 60.0:
+                            self._facing_left = vx < 0
+                        self._vel_x = vx
+                        self._vel_y = vy
+                        self._physics_reason = "throw"
+                        self._physics_active = True
+                        self._last_throw_trail_ts = 0.0
+                        self._animator.begin_throw(vx, vy)
+                        self._vfx.spawn_bounce_burst(sr.center().x(), sr.center().y(), wall=True)
+                    else:
+                        self._clamp_to_screen()
+                        self._animator.end_drag()
+                        self._on_drag_end()
+                        self._emit_anchor()
             else:
                 self._click_timer.start()
 

@@ -19,4 +19,5 @@ class EventBus(QObject):
     drawer_requested = pyqtSignal(str)              # tab key: chat|focus|gallery|settings
     chat_reply_ready = pyqtSignal(object)           # ChatReply
     api_test_finished = pyqtSignal(bool, str)       # ok, status message
+    api_models_fetched = pyqtSignal(int, bool, object, str)  # seq, ok, models, status message
     metrics_updated = pyqtSignal(float, float, int) # rss_mb, cpu_pct, fps
