@@ -194,7 +194,7 @@ class CompanionDrawer(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setStyleSheet(GOTHIC_QSS)
-        self._target_w = 482
+        self._target_w = 518
         self._target_h = 602
         self.setFixedSize(self._target_w, self._target_h)
 
@@ -272,7 +272,7 @@ class CompanionDrawer(QWidget):
         hdr.addWidget(btn_close)
         root.addLayout(hdr)
 
-        # 6 Sleek Tabs (simple interactions vs rich games cleanly separated)
+        # 7 Sleek Tabs (simple interactions, rich games, and standalone Desk Mode cleanly separated)
         tabs = QHBoxLayout()
         tabs.setSpacing(4)
         for idx, (key, label) in enumerate(
@@ -280,6 +280,7 @@ class CompanionDrawer(QWidget):
                 ("chat", "💬 对话"),
                 ("cute", "🎀 互动"),
                 ("games", "🎮 游乐"),
+                ("desk", "💻 桌案"),
                 ("focus", "⏱ 专注"),
                 ("gallery", "🎵 语音"),
                 ("settings", "⚙ 调律"),
@@ -297,6 +298,7 @@ class CompanionDrawer(QWidget):
         self._stack.addWidget(self._build_chat_tab())
         self._stack.addWidget(self._build_cute_tab())
         self._stack.addWidget(self._build_games_tab())
+        self._stack.addWidget(self._build_desk_tab())
         self._stack.addWidget(self._build_focus_tab())
         self._stack.addWidget(self._build_gallery_tab())
         self._stack.addWidget(self._build_settings_tab())
@@ -574,6 +576,8 @@ class CompanionDrawer(QWidget):
         laser: bool = False,
         rain: bool = False,
         badminton: bool = False,
+        desk_mode: bool = False,
+        music_react: bool = False,
     ) -> None:
         flags = {
             "toggle_patrol": patrol,
@@ -583,6 +587,7 @@ class CompanionDrawer(QWidget):
             "laser": laser,
             "toggle_rain": rain,
             "badminton": badminton,
+            "music_react": music_react,
         }
         for key, active in flags.items():
             entry = self._action_buttons.get(key)
@@ -598,6 +603,17 @@ class CompanionDrawer(QWidget):
             else:
                 btn.setText(orig_label)
                 btn.setStyleSheet("text-align: left; padding: 7px 10px; font-size: 11px;")
+
+        if hasattr(self, "_desk_full_btn") and hasattr(self, "_desk_active_btn"):
+            active_css = (
+                "background-color: rgba(212, 34, 78, 232); border: 1px solid #FFE0A6; "
+                "padding: 8px 10px; font-size: 12px; font-weight: 700;"
+            )
+            idle_css = "padding: 8px 10px; font-size: 12px;"
+            self._desk_full_btn.setText("● 🌙 全身自由形态" if not desk_mode else "🌙 全身自由形态")
+            self._desk_full_btn.setStyleSheet(idle_css if desk_mode else active_css)
+            self._desk_active_btn.setText("● 💻 桌案伴打形态" if desk_mode else "💻 桌案伴打形态")
+            self._desk_active_btn.setStyleSheet(active_css if desk_mode else idle_css)
 
     def _select_preset_scale(self, pct: int) -> None:
         self._scale_slider.setValue(pct)
@@ -737,6 +753,123 @@ class CompanionDrawer(QWidget):
         lay.addWidget(mg_card)
 
         self.sync_badminton_difficulty("normal")
+        lay.addStretch(1)
+        scroll = self._make_transparent_scroll(page)
+        outer_lay.addWidget(scroll, 1)
+        return outer
+
+    def _build_desk_tab(self) -> QWidget:
+        """Standalone Desk Companion (Bongo-Cat) & WASAPI Music Rhythm module tab."""
+        outer = QWidget()
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+        lay.setSpacing(10)
+
+        # Card 1: Bongo-Cat Desk Companion Form
+        dk_card = QFrame()
+        dk_card.setStyleSheet(
+            "QFrame { background: rgba(58, 18, 42, 200); border: 1px solid rgba(245, 206, 138, 145); border-radius: 12px; }"
+        )
+        dk_lay = QVBoxLayout(dk_card)
+        dk_lay.setContentsMargins(12, 10, 12, 10)
+        dk_lay.setSpacing(8)
+
+        dk_title = QLabel("💻 桌案伴打形态 · Bongo-Cat")
+        dk_title.setStyleSheet("border: none; background: transparent; color: #FFE0A6; font-size: 13px; font-weight: 700;")
+        dk_lay.addWidget(dk_title)
+
+        dk_sub = QLabel(
+            "手绘甜美哥特桌案、机械键盘与无线鼠标，实时分区同步敲键与控鼠（零字符记录）；"
+            "完整适配全部 13 种表情、8 款可叠加配饰（含吼姆玩偶）与雨天小红伞。"
+        )
+        dk_sub.setWordWrap(True)
+        dk_sub.setStyleSheet("border: none; background: transparent; color: #EAD0DC; font-size: 11px;")
+        dk_lay.addWidget(dk_sub)
+
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        self._desk_full_btn = QPushButton("● 🌙 全身自由形态")
+        self._desk_full_btn.setObjectName("GhostBtn")
+        self._desk_full_btn.setStyleSheet(
+            "background-color: rgba(212, 34, 78, 232); border: 1px solid #FFE0A6; "
+            "padding: 8px 10px; font-size: 12px; font-weight: 700;"
+        )
+        self._desk_full_btn.clicked.connect(lambda _chk=False: self._on_cute_action("full_mode"))
+        mode_row.addWidget(self._desk_full_btn, 1)
+
+        self._desk_active_btn = QPushButton("💻 桌案伴打形态")
+        self._desk_active_btn.setObjectName("GhostBtn")
+        self._desk_active_btn.setStyleSheet("padding: 8px 10px; font-size: 12px;")
+        self._desk_active_btn.clicked.connect(lambda _chk=False: self._on_cute_action("desk_mode_on"))
+        mode_row.addWidget(self._desk_active_btn, 1)
+        dk_lay.addLayout(mode_row)
+
+        hk_note = QLabel("快捷键：Ctrl+Alt+B 随时一键切换「桌案 ↔ 全身」形态")
+        hk_note.setStyleSheet("border: none; background: transparent; color: #CAA8BA; font-size: 10.5px;")
+        dk_lay.addWidget(hk_note)
+
+        self._desk_stats_lbl = QLabel("今日敲击 0 次（键盘 0 · 鼠标 0）· 累计 0 次（每 500 次 +3 好感）")
+        self._desk_stats_lbl.setWordWrap(True)
+        self._desk_stats_lbl.setStyleSheet(
+            "background: rgba(28, 12, 24, 175); border: 1px solid rgba(255, 220, 232, 42); "
+            "border-radius: 8px; padding: 7px 9px; color: #FFD580; font-size: 11px; font-weight: 700;"
+        )
+        dk_lay.addWidget(self._desk_stats_lbl)
+
+        self._chk_desk_counter = QCheckBox("显示桌案今日敲击计数与高速 APM 徽章")
+        self._chk_desk_counter.setStyleSheet("background: transparent;")
+        self._chk_desk_counter.toggled.connect(
+            lambda chk: self._on_patch_env_config and self._on_patch_env_config({"desk_show_counter": bool(chk)})
+        )
+        dk_lay.addWidget(self._chk_desk_counter)
+
+        self._chk_desk_props = QCheckBox("摆放桌案绯红红茶与马卡龙摆件")
+        self._chk_desk_props.setStyleSheet("background: transparent;")
+        self._chk_desk_props.toggled.connect(
+            lambda chk: self._on_patch_env_config and self._on_patch_env_config({"desk_show_props": bool(chk)})
+        )
+        dk_lay.addWidget(self._chk_desk_props)
+
+        acc_jump = QPushButton("🎀 前往装扮穿搭（8 款配饰全适配桌案模式）")
+        acc_jump.setObjectName("GhostBtn")
+        acc_jump.setStyleSheet("padding: 7px 10px; font-size: 11px;")
+        acc_jump.clicked.connect(lambda _chk=False: self.switch_tab("cute"))
+        dk_lay.addWidget(acc_jump)
+        lay.addWidget(dk_card)
+
+        # Card 2: Zero-Dependency WASAPI Music Rhythm
+        mr_card = QFrame()
+        mr_card.setStyleSheet(
+            "QFrame { background: rgba(58, 18, 42, 200); border: 1px solid rgba(245, 206, 138, 130); border-radius: 12px; }"
+        )
+        mr_lay = QVBoxLayout(mr_card)
+        mr_lay.setContentsMargins(12, 10, 12, 10)
+        mr_lay.setSpacing(8)
+
+        mr_title = QLabel("🎵 听歌音频律动 · WASAPI")
+        mr_title.setStyleSheet("border: none; background: transparent; color: #FFE0A6; font-size: 13px; font-weight: 700;")
+        mr_lay.addWidget(mr_title)
+
+        mr_sub = QLabel(
+            "零第三方依赖捕获 Windows 系统声音回环，随低音鼓点轻快点头晃马尾，"
+            "并在全身（径向光环）与桌案（双翼灯带）双模式下展开绯红鎏金水晶频谱。"
+        )
+        mr_sub.setWordWrap(True)
+        mr_sub.setStyleSheet("border: none; background: transparent; color: #EAD0DC; font-size: 11px;")
+        mr_lay.addWidget(mr_sub)
+
+        mr_btn = QPushButton("🎵 开启 / 关闭听歌音频律动")
+        mr_btn.setObjectName("GhostBtn")
+        mr_btn.setStyleSheet("text-align: left; padding: 8px 12px; font-size: 12px; font-weight: 700;")
+        mr_btn.clicked.connect(lambda _chk=False: self._on_cute_action("music_react"))
+        self._action_buttons["music_react"] = (mr_btn, "🎵 开启 / 关闭听歌音频律动")
+        mr_lay.addWidget(mr_btn)
+        lay.addWidget(mr_card)
+
         lay.addStretch(1)
         scroll = self._make_transparent_scroll(page)
         outer_lay.addWidget(scroll, 1)
@@ -1204,9 +1337,16 @@ class CompanionDrawer(QWidget):
         self._bond_stats.setText(
             f"好感 {state.affection_xp} XP · 摸头 {state.total_pats} · 投喂 {state.total_feeds} · 对话 {state.total_chats}"
         )
+        desk_today = int(state.desk_today_keys) + int(state.desk_today_clicks)
+        desk_suffix = f" · 敲击 {desk_today:,}" if desk_today > 0 else ""
         self._streak_lbl.setText(
-            f"🔥 连签 {state.checkin_streak} · 红球 {state.ball_best_rally} · 羽球 {state.badminton_best_rally} · 占卜 {state.total_fortunes}"
+            f"🔥 连签 {state.checkin_streak} · 红球 {state.ball_best_rally} · 羽球 {state.badminton_best_rally} · 占卜 {state.total_fortunes}{desk_suffix}"
         )
+        if hasattr(self, "_desk_stats_lbl"):
+            self._desk_stats_lbl.setText(
+                f"今日敲击 {desk_today:,} 次（键盘 {int(state.desk_today_keys):,} · 鼠标 {int(state.desk_today_clicks):,}）"
+                f" · 累计 {int(state.desk_total_inputs):,} 次（每 500 次 +3 好感）"
+            )
         if hasattr(self, "_game_bd_stats_lbl"):
             self._game_bd_stats_lbl.setText(
                 f"战绩 {state.badminton_wins} 胜 {state.badminton_losses} 负 · 最高连拍 {state.badminton_best_rally} 拍"
@@ -1513,7 +1653,7 @@ class CompanionDrawer(QWidget):
         ul.addWidget(self._update_status_lbl)
         lay.addWidget(upd_card)
 
-        hotkey_hint = QLabel("快捷键：Ctrl+Alt+L 显隐月下 · Ctrl+Alt+G 穿透锁定 · 滚轮缩放")
+        hotkey_hint = QLabel("快捷键：Ctrl+Alt+L 显隐 · Ctrl+Alt+B 桌案模式 · Ctrl+Alt+G 穿透锁定 · 滚轮缩放")
         hotkey_hint.setStyleSheet("color: #CAA8BA; font-size: 11px;")
         lay.addWidget(hotkey_hint)
         lay.addStretch(1)
@@ -1759,6 +1899,13 @@ class CompanionDrawer(QWidget):
         self._chk_peek.setChecked(cfg.edge_peek_enabled)
         self._chk_gravity.setChecked(cfg.gravity_enabled)
         self._chk_typing.setChecked(cfg.typing_react_enabled)
+        self._chk_desk_counter.blockSignals(True)
+        self._chk_desk_counter.setChecked(bool(getattr(cfg, "desk_show_counter", True)))
+        self._chk_desk_counter.blockSignals(False)
+        self._chk_desk_props.blockSignals(True)
+        self._chk_desk_props.setChecked(bool(getattr(cfg, "desk_show_props", True)))
+        self._chk_desk_props.blockSignals(False)
+        self._last_music_react_loaded = bool(getattr(cfg, "music_react_enabled", True))
         self._chk_chime.setChecked(cfg.hourly_chime_enabled)
         self._chk_ghost.setChecked(cfg.click_through_lock)
 
@@ -1873,6 +2020,9 @@ class CompanionDrawer(QWidget):
                 "edge_peek_enabled": self._chk_peek.isChecked(),
                 "gravity_enabled": self._chk_gravity.isChecked(),
                 "typing_react_enabled": self._chk_typing.isChecked(),
+                "desk_show_counter": self._chk_desk_counter.isChecked(),
+                "desk_show_props": self._chk_desk_props.isChecked(),
+                "music_react_enabled": bool(getattr(self, "_last_music_react_loaded", True)),
                 "hourly_chime_enabled": self._chk_chime.isChecked(),
                 "click_through_lock": self._chk_ghost.isChecked(),
                 "water_reminder_min": int(self._water_combo.currentData() or 0),
@@ -1898,7 +2048,7 @@ class CompanionDrawer(QWidget):
             self.set_api_test_result(True, "✦ 已保存配置（当前为纯本地离线模式）")
 
     def switch_tab(self, key: str) -> None:
-        order = {"chat": 0, "cute": 1, "games": 2, "focus": 3, "gallery": 4, "settings": 5}
+        order = {"chat": 0, "cute": 1, "games": 2, "desk": 3, "focus": 4, "gallery": 5, "settings": 6}
         self._stack.setCurrentIndex(order.get(key, 0))
         for k, btn in self._tab_buttons.items():
             if k == key:

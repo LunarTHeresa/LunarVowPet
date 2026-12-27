@@ -67,6 +67,8 @@ class PetTray(QSystemTrayIcon):
         on_check_update: Optional[Callable[[], None]] = None,
         on_set_weather_mode: Optional[Callable[[str], None]] = None,
         on_toggle_badminton: Optional[Callable[[], None]] = None,
+        on_toggle_desk_mode: Optional[Callable[[], None]] = None,
+        on_toggle_music_react: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(_build_crimson_moon_icon())
         self.setToolTip("月下誓约 · 予爱以心")
@@ -92,6 +94,18 @@ class PetTray(QSystemTrayIcon):
 
         _add("显示 / 隐藏 月下 (Ctrl+Alt+L)", on_toggle_visible)
         _add("召唤至屏幕中央", on_summon_center)
+        self._act_desk_mode: Optional[QAction] = None
+        if on_toggle_desk_mode is not None:
+            self._act_desk_mode = QAction("💻 桌案伴打模式 (Ctrl+Alt+B)", menu)
+            self._act_desk_mode.setCheckable(True)
+            self._act_desk_mode.triggered.connect(lambda _chk=False: on_toggle_desk_mode())
+            menu.addAction(self._act_desk_mode)
+        self._act_music_react: Optional[QAction] = None
+        if on_toggle_music_react is not None:
+            self._act_music_react = QAction("🎵 听歌音频律动", menu)
+            self._act_music_react.setCheckable(True)
+            self._act_music_react.triggered.connect(lambda _chk=False: on_toggle_music_react())
+            menu.addAction(self._act_music_react)
         menu.addSeparator()
         _add("💬 打开月下对话", on_open_chat)
         _add("👁 凝视当前屏幕", on_peek)
@@ -191,3 +205,15 @@ class PetTray(QSystemTrayIcon):
             act.blockSignals(True)
             act.setChecked(key == clean)
             act.blockSignals(False)
+
+    def sync_desk_mode(self, is_desk: bool) -> None:
+        if self._act_desk_mode is not None:
+            self._act_desk_mode.blockSignals(True)
+            self._act_desk_mode.setChecked(bool(is_desk))
+            self._act_desk_mode.blockSignals(False)
+
+    def sync_music_react(self, enabled: bool) -> None:
+        if self._act_music_react is not None:
+            self._act_music_react.blockSignals(True)
+            self._act_music_react.setChecked(bool(enabled))
+            self._act_music_react.blockSignals(False)

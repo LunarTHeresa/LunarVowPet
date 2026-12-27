@@ -121,6 +121,7 @@ class ChibiRigRenderer:
         upper_dy: float,
         side: bool = False,
         layer: str = "back",
+        desk_mode: bool = False,
     ) -> None:
         """Render split 2-layer chibi gothic parasol (back=underside+pole behind Luna, front=dome+bow over crown)."""
         front_pm, back_pm = self._get_umbrella_layers()
@@ -134,6 +135,11 @@ class ChibiRigRenderer:
             ax = 316.0 + pose.head_dx * 0.4
             ay = 406.0 + upper_dy
             rot_deg = 10.0 + math.sin(pose.time_sec * 2.4) * 1.8
+        elif desk_mode:
+            target_h = 490.0
+            ax = 376.0 + pose.head_dx * 0.4
+            ay = 426.0 + upper_dy
+            rot_deg = -14.5 + math.sin(pose.time_sec * 2.2) * 1.8
         else:
             target_h = 545.0
             ax = 376.0 + pose.head_dx * 0.4
@@ -780,4 +786,203 @@ class ChibiRigRenderer:
         painter.restore()
         if show_umbrella:
             self._draw_gothic_umbrella(painter, pose, upper_dy, side=False, layer="front")
+        painter.restore()
+
+    def desk_shoulder_positions(
+        self,
+        pose: RenderPose,
+        sr: QRectF,
+        facing_left: bool = False,
+        desk_tilt_deg: float = 0.0,
+        extra_dx: float = 0.0,
+        extra_dy: float = 0.0,
+        extra_torso_rot: float = 0.0,
+        extra_head_rot: float = 0.0,
+    ) -> Tuple[QPointF, QPointF]:
+        """Compute Luna's exact live (screen-left, screen-right) shoulder sockets inside `sr`."""
+        del extra_head_rot
+        if not self.ready:
+            return (
+                QPointF(sr.center().x() - 32.0 + extra_dx, sr.top() + sr.height() * 0.6 + extra_dy),
+                QPointF(sr.center().x() + 32.0 + extra_dx, sr.top() + sr.height() * 0.6 + extra_dy),
+            )
+        torso_pivot = self._parts["torso"].pivot_canvas
+        arm_l = self._parts["arm_left"].pivot_canvas
+        arm_r = self._parts["arm_right"].pivot_canvas
+        sx_sign = -1.0 if facing_left else 1.0
+        scale_x = pose.scale_x * sx_sign * (sr.width() / self._cache_w)
+        scale_y = pose.scale_y * (sr.height() / self._cache_h)
+        upper_dy = pose.body_dy * 1.35
+        total_torso_deg = pose.torso_rot_deg * 0.72 + extra_torso_rot
+        rad_t = math.radians(total_torso_deg)
+        ct, st = math.cos(rad_t), math.sin(rad_t)
+
+        piv_wx = sr.center().x() + extra_dx
+        piv_wy = sr.bottom() - sr.height() * 0.40 + extra_dy
+        rad_b = math.radians(desk_tilt_deg)
+        cb, sb = math.cos(rad_b), math.sin(rad_b)
+
+        def _map(pt: QPointF) -> QPointF:
+            lx = pt.x() - torso_pivot.x()
+            ly = pt.y() - torso_pivot.y()
+            rx = lx * ct - ly * st
+            ry = lx * st + ly * ct
+            cx = torso_pivot.x() + rx - self._cache_w * 0.5
+            cy = torso_pivot.y() + upper_dy + ry - self._cache_h
+            wx = sr.center().x() + extra_dx + cx * scale_x
+            wy = sr.bottom() + extra_dy + cy * scale_y
+            if abs(desk_tilt_deg) > 1e-4:
+                dx = wx - piv_wx
+                dy = wy - piv_wy
+                wx = piv_wx + dx * cb - dy * sb
+                wy = piv_wy + dx * sb + dy * cb
+            return QPointF(wx, wy)
+
+        p_l = _map(arm_l)
+        p_r = _map(arm_r)
+        return (p_r, p_l) if facing_left else (p_l, p_r)
+
+    def paint_upper_body_for_desk(
+        self,
+        painter: QPainter,
+        pose: RenderPose,
+        sr: QRectF,
+        clip_bottom_y: float,
+        accessories: Sequence[AccessoryId] = (),
+        facing_left: bool = False,
+        mouth_open: bool = False,
+        blink_amount: float = 0.0,
+        weather_effect: str = "clear",
+        umbrella_layer: str = "both",
+        pass_mode: str = "all",
+        clip_path: Optional[QPainterPath] = None,
+        desk_tilt_deg: float = 0.0,
+        extra_dx: float = 0.0,
+        extra_dy: float = 0.0,
+        extra_torso_rot: float = 0.0,
+        extra_head_rot: float = 0.0,
+    ) -> None:
+        """Render Luna's desk-mode passes ('all', 'back_body', 'head', or 'front_umbrella') for true Live2D Z-order."""
+        if not self.ready:
+            return
+
+        active_accs: List[AccessoryId] = []
+        seen = set()
+        for a in accessories:
+            if a not in (AccessoryId.NONE, AccessoryId.HOMU_PLUSH) and a not in seen:
+                seen.add(a)
+                active_accs.append(a)
+
+        torso_part = self._parts["torso"]
+        torso_pivot = torso_part.pivot_canvas
+
+        curr_key = pose.curr_mood.value
+        if pose.curr_mood == PetMood.IDLE and mouth_open and blink_amount < 0.65:
+            curr_key = "talk"
+        elif pose.curr_mood == PetMood.IDLE and blink_amount >= 0.65:
+            curr_key = "blink"
+        curr_head = self._resolve_head(curr_key)
+        prev_head = self._resolve_head(pose.prev_mood.value) if pose.blend < 0.99 and pose.prev_mood != pose.curr_mood else None
+
+        sx_sign = -1.0 if facing_left else 1.0
+        scale_x = pose.scale_x * sx_sign * (sr.width() / self._cache_w)
+        scale_y = pose.scale_y * (sr.height() / self._cache_h)
+        upper_dy = pose.body_dy * 1.35
+        total_torso_deg = pose.torso_rot_deg * 0.72 + extra_torso_rot
+        total_head_deg = pose.head_rot_deg + extra_head_rot
+        show_umbrella = weather_effect == "rain" and pose.curr_mood != PetMood.DRAG
+
+        piv_wx = sr.center().x() + extra_dx
+        piv_wy = sr.bottom() - sr.height() * 0.40 + extra_dy
+
+        def _apply_world_transform() -> None:
+            if abs(desk_tilt_deg) > 1e-4:
+                painter.translate(piv_wx, piv_wy)
+                painter.rotate(desk_tilt_deg)
+                painter.translate(-piv_wx, -piv_wy)
+            painter.translate(sr.center().x() + extra_dx, sr.bottom() + extra_dy)
+            painter.scale(scale_x, scale_y)
+            painter.translate(-self._cache_w * 0.5, -self._cache_h)
+
+        painter.save()
+        if umbrella_layer == "front" or pass_mode == "front_umbrella":
+            if show_umbrella:
+                _apply_world_transform()
+                self._draw_gothic_umbrella(painter, pose, upper_dy, side=False, layer="front", desk_mode=True)
+            painter.restore()
+            return
+
+        if pass_mode in ("all", "back_body", "head"):
+            if clip_path is not None:
+                painter.setClipPath(clip_path)
+            elif pass_mode in ("all", "back_body"):
+                painter.setClipRect(QRectF(0.0, 0.0, max(1000.0, sr.right() + 220.0), max(10.0, clip_bottom_y)))
+        _apply_world_transform()
+
+        if pass_mode in ("all", "back_body"):
+            if show_umbrella and umbrella_layer in ("back", "both"):
+                self._draw_gothic_umbrella(painter, pose, upper_dy, side=False, layer="back", desk_mode=True)
+
+            # Twin-tails locked to head transform (tucked inward & up so blurry inner seam hides behind head/torso!)
+            if curr_head is not None:
+                head_pivot = curr_head.pivot_canvas
+                painter.save()
+                painter.translate(torso_pivot.x(), torso_pivot.y() + upper_dy)
+                if abs(total_torso_deg) > 1e-3:
+                    painter.rotate(total_torso_deg)
+                painter.translate(
+                    head_pivot.x() - torso_pivot.x() + pose.head_dx * 1.6,
+                    head_pivot.y() - torso_pivot.y() + pose.head_dy * 1.8,
+                )
+                if abs(total_head_deg) > 1e-3:
+                    painter.rotate(total_head_deg)
+                self._draw_rel(painter, "tail_left", head_pivot, deg=pose.tail_left_deg, dx=18.0, dy=-26.0)
+                self._draw_rel(painter, "tail_right", head_pivot, deg=pose.tail_right_deg, dx=-18.0, dy=-26.0)
+                painter.restore()
+
+        # Upper torso (back_body/all) + head/accessories (head/all)
+        painter.save()
+        painter.translate(torso_pivot.x(), torso_pivot.y() + upper_dy)
+        if abs(total_torso_deg) > 1e-3:
+            painter.rotate(total_torso_deg)
+        if pass_mode in ("all", "back_body"):
+            self._blit_part(painter, torso_part)
+
+        if pass_mode in ("all", "head") and curr_head is not None:
+            head_pivot = curr_head.pivot_canvas
+            painter.save()
+            painter.translate(
+                head_pivot.x() - torso_pivot.x() + pose.head_dx * 1.6,
+                head_pivot.y() - torso_pivot.y() + pose.head_dy * 1.8,
+            )
+            if abs(total_head_deg) > 1e-3:
+                painter.rotate(total_head_deg)
+            if prev_head is not None:
+                painter.setOpacity(1.0)
+                self._blit_part(painter, prev_head)
+                painter.setOpacity(max(0.0, min(1.0, pose.blend)))
+                self._blit_part(painter, curr_head)
+            else:
+                painter.setOpacity(1.0)
+                self._blit_part(painter, curr_head)
+            painter.setOpacity(1.0)
+
+            if active_accs:
+                painter.translate(
+                    self._cache_w * 0.5 - head_pivot.x(),
+                    self._cache_h - head_pivot.y(),
+                )
+                paint_head_accessories(
+                    painter,
+                    active_accs,
+                    head_top_y=-self._cache_h * 0.81,
+                    head_w=self._cache_w,
+                    t=pose.time_sec,
+                    side_profile=False,
+                )
+            painter.restore()
+        painter.restore()
+
+        if pass_mode == "all" and show_umbrella and umbrella_layer == "both":
+            self._draw_gothic_umbrella(painter, pose, upper_dy, side=False, layer="front", desk_mode=True)
         painter.restore()

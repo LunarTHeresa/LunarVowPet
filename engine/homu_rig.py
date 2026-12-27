@@ -78,6 +78,19 @@ class _HomuSpriteBank:
 
 
 _BANK: Optional[_HomuSpriteBank] = None
+_FONT_AIM: Optional[QFont] = None
+_FONT_MAX: Optional[QFont] = None
+_FONT_WIN: Optional[QFont] = None
+
+
+def _get_homu_fonts() -> Tuple[QFont, QFont, QFont]:
+    global _FONT_AIM, _FONT_MAX, _FONT_WIN
+    if _FONT_AIM is None:
+        _FONT_AIM = QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold)
+        _FONT_MAX = QFont("Microsoft YaHei UI", 8, QFont.Weight.ExtraBold)
+        _FONT_WIN = QFont("Microsoft YaHei UI", 12, QFont.Weight.Bold)
+    assert _FONT_MAX is not None and _FONT_WIN is not None
+    return _FONT_AIM, _FONT_MAX, _FONT_WIN
 
 
 def _sprite_bank() -> _HomuSpriteBank:
@@ -163,7 +176,8 @@ def _paint_aim_arrow(p: QPainter, ox: float, oy: float, aim_mode: str, charge: f
             p.setPen(QPen(col, 1.1))
             p.drawRoundedRect(pill, 5.0, 5.0)
             p.setPen(col)
-            p.setFont(QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold))
+            font_aim, _, _ = _get_homu_fonts()
+            p.setFont(font_aim)
             p.drawText(pill, Qt.AlignmentFlag.AlignCenter, lbl)
     p.restore()
 
@@ -236,7 +250,8 @@ def paint_animated_homu(
             p.setBrush(QColor(186, 36, 74, 235))
             p.drawRoundedRect(mbadge, 6.0, 6.0)
             p.setPen(QColor(255, 246, 182))
-            p.setFont(QFont("Microsoft YaHei UI", 8, QFont.Weight.ExtraBold))
+            _, font_max, _ = _get_homu_fonts()
+            p.setFont(font_max)
             p.drawText(mbadge, Qt.AlignmentFlag.AlignCenter, "MAX!")
 
     # 3. Directional aiming arrow (always points forward toward net on right)
@@ -298,7 +313,8 @@ def paint_animated_homu(
     # Sparkly win flair above head when scoring a point
     if st.emote == "win":
         p.setPen(QColor(255, 224, 118))
-        p.setFont(QFont("Microsoft YaHei UI", 12, QFont.Weight.Bold))
+        _, _, font_win = _get_homu_fonts()
+        p.setFont(font_win)
         p.drawText(QRectF(-38.0, -draw_h - 14.0, 76.0, 22.0), Qt.AlignmentFlag.AlignCenter, "★ ♪ ★")
 
     # Active Swing Crescent Slash

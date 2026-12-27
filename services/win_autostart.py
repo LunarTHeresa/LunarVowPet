@@ -22,6 +22,7 @@ MOD_CONTROL = 0x0002
 MOD_NOREPEAT = 0x4000
 VK_L = 0x4C
 VK_G = 0x47
+VK_B = 0x42
 
 
 def _launch_command() -> str:
@@ -73,25 +74,32 @@ class _MSG(ctypes.Structure):
 
 
 class GlobalHotkeyFilter(QAbstractNativeEventFilter):
-    """Low-overhead Win32 global hotkeys: Ctrl+Alt+L (show/hide), Ctrl+Alt+G (ghost lock)."""
+    """Low-overhead Win32 global hotkeys: Ctrl+Alt+L (show/hide), Ctrl+Alt+G (ghost lock), Ctrl+Alt+B (desk mode)."""
 
     ID_TOGGLE_VISIBLE = 1
     ID_TOGGLE_LOCK = 2
+    ID_TOGGLE_DESK_MODE = 3
 
     def __init__(
         self,
         on_toggle_visible: Optional[Callable[[], None]] = None,
         on_toggle_lock: Optional[Callable[[], None]] = None,
+        on_toggle_desk_mode: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__()
         self._on_toggle_visible = on_toggle_visible
         self._on_toggle_lock = on_toggle_lock
+        self._on_toggle_desk_mode = on_toggle_desk_mode
         self._registered_ids: list[int] = []
 
     def register(self) -> None:
         user32 = ctypes.windll.user32
         mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
-        for hid, vk in ((self.ID_TOGGLE_VISIBLE, VK_L), (self.ID_TOGGLE_LOCK, VK_G)):
+        for hid, vk in (
+            (self.ID_TOGGLE_VISIBLE, VK_L),
+            (self.ID_TOGGLE_LOCK, VK_G),
+            (self.ID_TOGGLE_DESK_MODE, VK_B),
+        ):
             try:
                 if user32.RegisterHotKey(None, hid, mods, vk):
                     self._registered_ids.append(hid)
@@ -118,6 +126,9 @@ class GlobalHotkeyFilter(QAbstractNativeEventFilter):
                         return True, 0
                     if hid == self.ID_TOGGLE_LOCK and self._on_toggle_lock:
                         self._on_toggle_lock()
+                        return True, 0
+                    if hid == self.ID_TOGGLE_DESK_MODE and self._on_toggle_desk_mode:
+                        self._on_toggle_desk_mode()
                         return True, 0
         except Exception:
             pass

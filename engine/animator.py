@@ -134,6 +134,8 @@ class RenderPose:
     air_tilt_deg: float = 0.0
     holding_racket: bool = False
     racket_smash_glow: float = 0.0
+    music_energy: float = 0.0
+    music_beat: float = 0.0
 
 
 class PetAnimator:
@@ -189,6 +191,11 @@ class PetAnimator:
         self._laser_tilt_deg = 0.0
         self._badminton_mode = False
         self._badminton_smash = False
+        self._music_active = False
+        self._music_energy = 0.0
+        self._music_beat = 0.0
+        self._music_beat_side = 1
+        self._last_music_beat_in = 0.0
 
         # Smoothed articulated bone state
         self._arm_l = 2.0
@@ -291,9 +298,20 @@ class PetAnimator:
             or self.is_cheering
             or self.is_dancing
             or self.has_timed_action
+            or self._music_active
             or (0.01 < self._walk_blend < 0.99)
             or self._curr_mood in (PetMood.PAT, PetMood.DRAG, PetMood.YANDERE, PetMood.EAT, PetMood.CHEER)
         )
+
+    def set_music_state(self, active: bool, energy: float, beat_pulse: float) -> None:
+        """Feed live WASAPI music rhythm metrics into Luna's procedural head-nod & tail groove."""
+        self._music_active = bool(active)
+        self._music_energy = max(0.0, min(1.0, float(energy))) if active else 0.0
+        bp = max(0.0, min(1.0, float(beat_pulse))) if active else 0.0
+        if bp > 0.55 and self._last_music_beat_in <= 0.35:
+            self._music_beat_side = -self._music_beat_side
+        self._last_music_beat_in = bp
+        self._music_beat = bp if bp > self._music_beat else self._music_beat
 
     def set_mood(self, mood: PetMood, hold_sec: float = 4.5, force: bool = False) -> None:
         now = time.time()
@@ -775,9 +793,28 @@ class PetAnimator:
         sx = max(0.86, min(1.14, 1.0 + self._squash * 0.40 - breathe * 0.005 + voice_bounce * 0.012 + chomp + dance_squash + walk_squash))
         sy = max(0.86, min(1.14, 1.0 - self._squash * 0.50 + breathe * 0.008 + voice_bounce * 0.018 - chomp * 0.7 - dance_squash - walk_squash))
         # Keep boots planted vertically & horizontally on floor when standing! Move breathing/look into upper body_dy!
+        self._music_beat *= math.exp(-10.5 * dt)
+        music_groove_ok = (
+            self._music_active
+            and not is_drag_state
+            and not self._badminton_mode
+            and not self.is_blood_moon
+            and not self.has_timed_action
+            and self._curr_mood != PetMood.SLEEPY
+        )
+        m_energy = self._music_energy if music_groove_ok else 0.0
+        m_beat = self._music_beat if music_groove_ok else 0.0
+        m_sway = (math.sin(self._time * 5.2) * (0.55 + 0.45 * m_energy) + self._music_beat_side * m_beat * 0.45) if music_groove_ok else 0.0
+
         offset_x = math.sin(self._time * 38.0) * 1.8 if self.is_blood_moon else 0.0
         offset_y = -hop_arc - dance_hop - twirl_jump - waltz_hop
-        t_body_dy = -breathe * 1.5 + self._lean_y * 1.8 - voice_bounce * 3.4 - (abs(math.sin(self._walk_phase * 2.0)) * 2.4 * self._walk_blend)
+        t_body_dy = (
+            -breathe * 1.5
+            + self._lean_y * 1.8
+            - voice_bounce * 3.4
+            - (abs(math.sin(self._walk_phase * 2.0)) * 2.4 * self._walk_blend)
+            + m_beat * 3.2
+        )
 
         if (self._curr_mood == PetMood.DRAG or self._dragging) and not self._airborne:
             offset_y += math.sin(self._time * 7.5) * 3.5
@@ -829,12 +866,20 @@ class PetAnimator:
 
         head_rot_deg = max(
             -14.0,
-            min(14.0, self._lean_x * 4.5 + math.sin(t * 1.65) * 1.4 + mood_head_bias + self._laser_tilt_deg),
+            min(
+                14.0,
+                self._lean_x * 4.5
+                + math.sin(t * 1.65) * 1.4
+                + mood_head_bias
+                + self._laser_tilt_deg
+                + m_sway * (4.6 * min(1.0, 0.45 + m_energy * 0.85)),
+            ),
         )
-        head_dx = self._lean_x * 3.2 + mood_head_dx_bias
+        head_dx = self._lean_x * 3.2 + mood_head_dx_bias + m_sway * 1.6
         head_dy = (
             -breathe * 1.0
             - voice_bounce * 2.2
+            + m_beat * 2.4
             + (math.sin(t * 14.0) * 1.8 if self.is_eating else 0.0)
             + (2.2 if self._curr_mood == PetMood.SLEEPY else 0.0)
         )
@@ -852,11 +897,11 @@ class PetAnimator:
         t_leg_r_dy = 0.0
         t_leg_l_sy = 1.0
         t_leg_r_sy = 1.0
-        t_torso_rot = math.sin(t * 1.7) * 1.4 + self._lean_x * 3.4 + snow_shiver * 0.8
+        t_torso_rot = math.sin(t * 1.7) * 1.4 + self._lean_x * 3.4 + snow_shiver * 0.8 + m_sway * 2.2
         t_skirt_rot = math.sin(t * 2.0 - 0.3) * 2.0
-        t_tail_sway = 3.5 + math.sin(t * 2.2 - 0.55) * 4.2 + voice_bounce * 5.0
-        t_tail_l = t_tail_sway - self._tilt * 0.35 - self._drag_inertia * 0.4
-        t_tail_r = -t_tail_sway - self._tilt * 0.35 - self._drag_inertia * 0.4
+        t_tail_sway = 3.5 + math.sin(t * 2.2 - 0.55) * 4.2 + voice_bounce * 5.0 + m_energy * 5.5 + m_beat * 4.5
+        t_tail_l = t_tail_sway - self._tilt * 0.35 - self._drag_inertia * 0.4 - m_sway * 4.0
+        t_tail_r = -t_tail_sway - self._tilt * 0.35 - self._drag_inertia * 0.4 - m_sway * 4.0
         t_twirl_sx = 1.0
         t_homu_squish = 0.0
         t_homu_rot = 0.0
@@ -1301,4 +1346,6 @@ class PetAnimator:
                 if (self._action_kind == "badminton_swing" and self._action_elapsed < self._action_dur)
                 else 0.0
             ),
+            music_energy=m_energy,
+            music_beat=m_beat,
         )

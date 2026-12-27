@@ -227,6 +227,7 @@ class AudioEngine:
         self._sfx_layers: List[tuple[array.array, int]] = []
         self._idle_blocks = 0
         self._stream_needs_reopen = False
+        self._keep_awake = False
         self._suspend_timer: Optional[threading.Timer] = None
 
         # Preallocated callback scratch buffers (zero per-block heap churn)
@@ -299,7 +300,24 @@ class AudioEngine:
                 self._suspend_timer.cancel()
                 self._suspend_timer = None
 
+    def set_keep_awake(self, active: bool) -> None:
+        """Keep WASAPI output stream warm during real-time mini-games to avoid reopen stalls."""
+        self._keep_awake = bool(active)
+        if self._keep_awake:
+            self._cancel_suspend_timer()
+            return
+        with self._lock:
+            idle = (
+                self._voice_buf is None
+                and self._fadeout_buf is None
+                and not self._sfx_layers
+            )
+        if idle and self._stream is not None:
+            self._schedule_idle_suspend(2.0)
+
     def _schedule_idle_suspend(self, delay_sec: float = 2.0) -> None:
+        if self._keep_awake:
+            return
         with self._timer_lock:
             if self._suspend_timer is not None:
                 self._suspend_timer.cancel()
@@ -309,6 +327,8 @@ class AudioEngine:
             self._suspend_timer = t
 
     def _suspend_if_idle(self) -> None:
+        if self._keep_awake:
+            return
         with self._stream_lock:
             with self._lock:
                 idle = (
@@ -517,8 +537,7 @@ class AudioEngine:
             self._sfx_cache["swoosh"] = sig
         self._enqueue_sfx(sig)
 
-    def play_racket_hit(self, smash: bool = False, ultimate: bool = False) -> None:
-        """Procedural crisp badminton racket cork pop + string bed twang (with optional gold ultimate chord)."""
+    def _build_racket_hit(self, smash: bool = False, ultimate: bool = False) -> array.array:
         key = f"racket_{int(bool(smash))}_{int(bool(ultimate))}"
         sig = self._sfx_cache.get(key)
         if sig is None:
@@ -551,10 +570,9 @@ class AudioEngine:
                 val = cork + twang + whip + chord
                 sig[i] = val if math.isfinite(val) else 0.0
             self._sfx_cache[key] = sig
-        self._enqueue_sfx(sig)
+        return sig
 
-    def play_net_thud(self) -> None:
-        """Brief damped cord thump when shuttlecock clips or faults on the center net."""
+    def _build_net_thud(self) -> array.array:
         sig = self._sfx_cache.get("net_thud")
         if sig is None:
             dur = 0.095
@@ -572,10 +590,9 @@ class AudioEngine:
                 val = body + cord
                 sig[i] = val if math.isfinite(val) else 0.0
             self._sfx_cache["net_thud"] = sig
-        self._enqueue_sfx(sig)
+        return sig
 
-    def play_charge_ready(self) -> None:
-        """Brief rising bright crystal twin-tone signaling 100% full power charge."""
+    def _build_charge_ready(self) -> array.array:
         sig = self._sfx_cache.get("charge_ready")
         if sig is None:
             dur = 0.14
@@ -594,7 +611,30 @@ class AudioEngine:
                 val = (n1 + n2) * 0.14
                 sig[i] = val if math.isfinite(val) else 0.0
             self._sfx_cache["charge_ready"] = sig
-        self._enqueue_sfx(sig)
+        return sig
+
+    def prewarm_badminton_sfx(self) -> None:
+        """Pre-synthesize all badminton SFX buffers & wake output stream before rally starts."""
+        self._build_racket_hit(smash=False, ultimate=False)
+        self._build_racket_hit(smash=True, ultimate=False)
+        self._build_racket_hit(smash=True, ultimate=True)
+        self._build_net_thud()
+        self._build_charge_ready()
+        if not self._muted:
+            self._cancel_suspend_timer()
+            self._ensure_stream_active()
+
+    def play_racket_hit(self, smash: bool = False, ultimate: bool = False) -> None:
+        """Procedural crisp badminton racket cork pop + string bed twang (with optional gold ultimate chord)."""
+        self._enqueue_sfx(self._build_racket_hit(smash=smash, ultimate=ultimate))
+
+    def play_net_thud(self) -> None:
+        """Brief damped cord thump when shuttlecock clips or faults on the center net."""
+        self._enqueue_sfx(self._build_net_thud())
+
+    def play_charge_ready(self) -> None:
+        """Brief rising bright crystal twin-tone signaling 100% full power charge."""
+        self._enqueue_sfx(self._build_charge_ready())
 
     def _enqueue_sfx(self, samples: array.array) -> None:
         if self._muted:

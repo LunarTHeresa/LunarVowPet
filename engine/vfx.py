@@ -938,3 +938,82 @@ class VfxEngine:
         painter.setPen(QPen(QColor(215, 36, 76, 175), 0.9))
         painter.setBrush(QColor(28, 10, 20, 235))
         painter.drawPath(path)
+
+    def paint_music_spectrum(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        bands: Sequence[float],
+        energy: float,
+        desk_mode: bool = False,
+        desk_top_y: float = 0.0,
+    ) -> None:
+        """Render glowing crimson-gold crystal equalizer bars synced to live WASAPI system audio."""
+        if energy <= 0.02 or not bands:
+            return
+        vals = list(bands[:8])
+        while len(vals) < 8:
+            vals.append(0.0)
+        peak = max(vals)
+        if peak <= 0.02:
+            return
+
+        s = self._scale
+        # Mirror 8 bands -> 16 balanced bars (bass strong in center/inner flanks)
+        mirrored = list(reversed(vals)) + vals
+        n_bars = len(mirrored)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+
+        if desk_mode:
+            # Split into two glowing flanking equalizer wings clear of Luna's head & shoulders
+            bar_w = 5.6 * s
+            gap = 3.5 * s
+            inner_offset = 106.0 * s
+            max_h = 78.0 * s
+            base_y = desk_top_y + 3.0 * s
+            alpha_boost = min(1.0, 0.48 + energy)
+            left_bands = list(reversed(vals))  # treble outer-left -> bass inner-left
+            right_bands = list(vals)           # bass inner-right -> treble outer-right
+            for side, wing_vals in ((-1.0, left_bands), (1.0, right_bands)):
+                for i, v in enumerate(wing_vals):
+                    amp = max(0.08, min(1.0, float(v)))
+                    bh = max(5.0 * s, amp * max_h)
+                    if side < 0.0:
+                        bx = cx - inner_offset - (len(wing_vals) - i) * bar_w - (len(wing_vals) - 1 - i) * gap
+                    else:
+                        bx = cx + inner_offset + i * (bar_w + gap)
+                    by = base_y - bh
+                    grad = QLinearGradient(bx, by, bx, base_y)
+                    grad.setColorAt(0.0, QColor(255, 226, 152, int(232 * alpha_boost)))
+                    grad.setColorAt(0.52, QColor(238, 62, 108, int(212 * alpha_boost)))
+                    grad.setColorAt(1.0, QColor(124, 16, 48, 70))
+                    painter.setBrush(grad)
+                    painter.drawRoundedRect(QRectF(bx, by, bar_w, bh), 2.5 * s, 2.5 * s)
+                    # Subtle bright crystal cap pip
+                    painter.setBrush(QColor(255, 242, 200, int(235 * alpha_boost)))
+                    painter.drawRoundedRect(QRectF(bx, by, bar_w, 2.8 * s), 1.4 * s, 1.4 * s)
+        else:
+            # Subtle radial crystal halo bars behind Luna's upper silhouette
+            inner_r = 98.0 * s
+            max_len = 36.0 * s
+            bar_w = 5.4 * s
+            span_deg = 166.0
+            start_deg = 180.0 + (180.0 - span_deg) * 0.5
+            for i, v in enumerate(mirrored):
+                amp = max(0.05, min(1.0, float(v)))
+                blen = max(4.0 * s, amp * max_len)
+                ang_deg = start_deg + (i / max(1, n_bars - 1)) * span_deg
+                painter.save()
+                painter.translate(cx, cy - 22.0 * s)
+                painter.rotate(ang_deg + 90.0)
+                grad = QLinearGradient(0.0, -inner_r - blen, 0.0, -inner_r)
+                grad.setColorAt(0.0, QColor(255, 226, 156, int(210 * min(1.0, 0.4 + energy))))
+                grad.setColorAt(0.6, QColor(236, 52, 98, int(185 * min(1.0, 0.4 + energy))))
+                grad.setColorAt(1.0, QColor(128, 16, 48, 55))
+                painter.setBrush(grad)
+                painter.drawRoundedRect(QRectF(-bar_w * 0.5, -inner_r - blen, bar_w, blen), 2.6 * s, 2.6 * s)
+                painter.restore()
+        painter.restore()

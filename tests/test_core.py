@@ -977,7 +977,7 @@ class CoreTests(unittest.TestCase):
         drawer.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
         drawer.show()
         _QT_APP.processEvents()
-        self.assertEqual((drawer.width(), drawer.height()), (482, 602))
+        self.assertEqual((drawer.width(), drawer.height()), (518, 602))
         drawer.close()
 
     def test_frozen_paths_and_autostart_command(self) -> None:
@@ -2138,9 +2138,16 @@ class CoreTests(unittest.TestCase):
             self.assertGreater(int((h_arr[:, :, 3] > 120).sum()), 4000)
             self.assertEqual(int(h_arr[0, :, 3].sum()), 0)
 
-        # 3. Procedural badminton SFX run cleanly
+        # 3. Procedural badminton SFX prewarm & keep-awake guard
         audio = AudioEngine()
         try:
+            audio.set_keep_awake(True)
+            audio.prewarm_badminton_sfx()
+            for sfx_key in ("racket_0_0", "racket_1_0", "racket_1_1", "net_thud", "charge_ready"):
+                self.assertIn(sfx_key, audio._sfx_cache)
+            audio._schedule_idle_suspend(0.05)
+            self.assertIsNone(audio._suspend_timer)
+            audio.set_keep_awake(False)
             audio.play_racket_hit(smash=False)
             audio.play_racket_hit(smash=True)
             audio.play_racket_hit(smash=True, ultimate=True)
@@ -2163,7 +2170,13 @@ class CoreTests(unittest.TestCase):
             session.start(court, pet_cx=1400.0, pet_cy=820.0, best_rally=2, show_windows=False)
             self.assertTrue(session.is_active)
 
-            # Court & HOMU windows render cleanly
+            # Court bg cache, IME immunity, HUD NoFocus & HOMU windows render cleanly
+            from PyQt6.QtWidgets import QPushButton
+
+            self.assertFalse(session.input_shield.testAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled))
+            for btn in session.hud.findChildren(QPushButton):
+                self.assertEqual(btn.focusPolicy(), Qt.FocusPolicy.NoFocus)
+            self.assertIsNotNone(session.court._bg_cache)
             session.court.show_banner("🔥 赛点！", accent="gold", duration=1.0)
             court_img = QImage(session.court.size(), QImage.Format.Format_ARGB32)
             court_img.fill(0)
@@ -2274,6 +2287,15 @@ class CoreTests(unittest.TestCase):
             session.shuttle.vx = 1400.0
             session.shuttle.vy = -100.0
             self.assertTrue(session.is_shuttle_going_out(floor_y))
+            # Verify ballistic landing cache returns identical value AND invalidates on direct mutation
+            cached_lx = session._simulate_landing_x(floor_y)
+            session._pred_shot_seq = -1
+            fresh_lx = session._simulate_landing_x(floor_y)
+            self.assertAlmostEqual(cached_lx, fresh_lx, places=3)
+            session.shuttle.vx = 120.0
+            slow_lx = session._simulate_landing_x(floor_y)
+            self.assertLess(slow_lx, fresh_lx - 100.0)
+            session.shuttle.vx = 1400.0
             luna_before_out = session.luna_score
             for _ in range(12):
                 if session.state != "rally":
@@ -2590,6 +2612,264 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(mock_proc.call_count, 1)
         top = ww.find_first_real_user_window(exclude_pid=os.getpid())
         self.assertTrue(top is None or len(top) == 4)
+
+    def test_desk_mode_input_monitor_renderer_and_music_react(self) -> None:
+        import math
+        from PyQt6.QtCore import QPointF, Qt
+        from PyQt6.QtGui import QImage, QPainter
+        from engine.desk_renderer import DESK_BASE_H, DESK_BASE_W, DeskModeRenderer, _key_center
+        from services.audio_react_service import analyze_pcm_samples
+        from services.input_monitor import DeskInputMonitor
+        from ui.pet_window import PetWindow
+
+        # 1. DeskInputMonitor: privacy-safe zone mapping, auto-switch, fast typing APM
+        mon = DeskInputMonitor()
+        t0 = 100.0
+        mon.inject_key_event("left", 1, 2, now=t0)
+        s1 = mon.build_snapshot(now=t0)
+        self.assertTrue(s1.left_down)
+        self.assertEqual(s1.left_key_slot, (1, 2))
+        self.assertIn((1, 2), s1.active_keys)
+
+        mon.inject_key_event("right", 7, 1, now=t0 + 0.05)
+        s2 = mon.build_snapshot(now=t0 + 0.05)
+        self.assertTrue(s2.right_down)
+        self.assertEqual(s2.right_key_slot, (7, 1))
+        self.assertEqual(s2.right_hand_mode, "keyboard")
+        self.assertIn((7, 1), s2.active_keys)
+
+        mon.inject_key_event("center", 4, 3, now=t0 + 0.10)
+        s3 = mon.build_snapshot(now=t0 + 0.10)
+        self.assertIn((4, 3), s3.active_keys)
+
+        mon.inject_mouse_event(0.6, 0.4, lmb=True, now=t0 + 0.15)
+        s4 = mon.build_snapshot(now=t0 + 0.15)
+        self.assertEqual(s4.right_hand_mode, "mouse")
+        self.assertAlmostEqual(s4.lmb_glow, 1.0, places=3)
+        self.assertAlmostEqual(s4.mouse_nx, 0.6, places=3)
+        self.assertAlmostEqual(s4.mouse_ny, 0.4, places=3)
+
+        # Rolling 10s APM >= 140 triggers is_fast_typing (24 events * 6 = 144)
+        for i in range(24):
+            mon.inject_key_event("left", i % 5, i % 4, now=t0 + 0.5 + i * 0.05)
+        s_fast = mon.build_snapshot(now=t0 + 2.0)
+        self.assertTrue(s_fast.is_fast_typing)
+        self.assertGreaterEqual(s_fast.apm, 140.0)
+        # Confirm snapshot stores zone tuples & counts only (zero character logging)
+        for k in s_fast.active_keys.keys():
+            self.assertIsInstance(k, tuple)
+            self.assertEqual(len(k), 2)
+        self.assertIn(s_fast.right_hand_mode, ("keyboard", "mouse"))
+
+        # 2. analyze_pcm_samples: silence vs 100 Hz bass kick + 1 kHz melody
+        rms_0, bass_0, beat_0, bands_0, _, _ = analyze_pcm_samples(
+            [0.0] * 512, 48000, avg_bass=0.0, last_beat_ts=-10.0, now_ts=1.0
+        )
+        self.assertEqual(rms_0, 0.0)
+        self.assertEqual(bass_0, 0.0)
+        self.assertEqual(beat_0, 0.0)
+        self.assertEqual(bands_0, (0.0,) * 8)
+
+        mix = [
+            0.7 * math.sin(2.0 * math.pi * 100.0 * n / 48000.0)
+            + 0.35 * math.sin(2.0 * math.pi * 1000.0 * n / 48000.0)
+            for n in range(1024)
+        ]
+        rms_m, bass_m, beat_m, bands_m, _, _ = analyze_pcm_samples(
+            mix, 48000, avg_bass=0.0, last_beat_ts=-10.0, now_ts=1.0
+        )
+        self.assertGreater(rms_m, 0.2)
+        self.assertGreater(bass_m, 0.15)
+        self.assertGreater(beat_m, 0.5)
+        self.assertEqual(len(bands_m), 8)
+        self.assertGreater(max(bands_m[:2]), 0.1)
+        self.assertGreater(bands_m[4], 0.1)
+
+        # 3. Authentic 3/4 oblique Bongo-Cat-Mver desk & prop assets integrity
+        desk_dir = ROOT / "assets" / "desk"
+        meta_p = desk_dir / "desk_meta.json"
+        self.assertTrue(meta_p.exists())
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        for fn in (
+            "desk_mouse.png",
+            "desk_teacup.png",
+        ):
+            fp = desk_dir / fn
+            self.assertTrue(fp.exists(), f"Missing Banana desk asset: {fn}")
+            im = Image.open(fp)
+            self.assertEqual(im.mode, "RGBA")
+            arr_p = np.asarray(im)
+            self.assertEqual(int(arr_p[0, 0, 3]), 0, f"Corner not transparent in {fn}")
+            self.assertGreater(int((arr_p[:, :, 3] > 200).sum()), 2000, f"Too few opaque pixels in {fn}")
+
+        # 3b. Verify authentic clockwise Bongo-Cat slope: upper-left higher than upper-right, mousepad LEFT, Spacebar TOP!
+        desk_q = meta["desk_quad"]
+        self.assertGreater(float(desk_q[1][1]), float(desk_q[0][1]), "Desk must slope clockwise (upper-left higher -> lower-right lower)")
+        kb_q = meta["kb_quad"]
+        pad_q = meta["pad_quad"]
+        kb_cx = sum(pt[0] for pt in kb_q) / 4.0
+        pad_cx = sum(pt[0] for pt in pad_q) / 4.0
+        self.assertLess(pad_cx, kb_cx, "Mousepad must sit on viewer-LEFT (Luna's right hand)")
+        self.assertLess(_key_center(kb_q, 4, 3).y(), _key_center(kb_q, 4, 0).y(), "Spacebar (row 3) must face Luna at TOP edge")
+        self.assertGreater(_key_center(kb_q, 0, 0).x(), _key_center(kb_q, 9, 0).x(), "Esc (col 0) must sit on Luna's left side (viewer-RIGHT)")
+
+        # 4. DeskModeRenderer: oblique desk render, keycap check, ALL 8 accessories (incl. HOMU_PLUSH w/ show_props=False), hit-test
+        rig = ChibiRigRenderer()
+        vfx = VfxEngine(DESK_BASE_W, DESK_BASE_H)
+        vfx._summon_until = 0.0
+        desk = DeskModeRenderer()
+        anim = PetAnimator()
+        idle_mon = DeskInputMonitor()
+        idle_snap = idle_mon.build_snapshot(now=t0)
+        desk.step(0.02, idle_snap)
+        pose = anim.step(0.02)
+
+        def _render_desk(inp, accs=(), bands=(), energy=0.0, weather="clear", show_props=True, show_counter=True) -> np.ndarray:
+            img = QImage(DESK_BASE_W, DESK_BASE_H, QImage.Format.Format_ARGB32)
+            img.fill(0)
+            pt = QPainter(img)
+            desk.paint_desk(
+                painter=pt,
+                rig=rig,
+                vfx=vfx,
+                pose=pose,
+                inp=inp,
+                width=DESK_BASE_W,
+                height=DESK_BASE_H,
+                accessories=accs,
+                weather_effect=weather,
+                music_bands=bands,
+                music_energy=energy,
+                show_props=show_props,
+                show_counter=show_counter,
+                today_total=1284,
+            )
+            pt.end()
+            raw = img.bits().asstring(img.sizeInBytes())
+            return np.frombuffer(raw, dtype=np.uint8).reshape((DESK_BASE_H, DESK_BASE_W, 4)).copy()
+
+        # BGRA layout for Format_ARGB32 on little-endian Windows (trapezoid keypad on viewer-RIGHT!)
+        arr_idle = _render_desk(idle_snap, show_props=False)
+        kb_crop = arr_idle[260:328, 180:322]
+        light_keycaps = (kb_crop[:, :, 2] > 180) & (kb_crop[:, :, 1] > 160) & (kb_crop[:, :, 3] > 200)
+        self.assertGreater(int(light_keycaps.sum()), 350, "Cel-shaded keycaps missing inside viewer-RIGHT keypad region")
+
+        # Verify live shoulder sockets actually shift with mouse follow-through (never frozen!) + 180° true mouse axes!
+        from PyQt6.QtCore import QRectF
+        from engine.desk_renderer import _mouse_pos
+        rr = QRectF(*meta["rig_rect"])
+        sh_tl = rig.desk_shoulder_positions(pose, rr, facing_left=True, desk_tilt_deg=2.0, extra_dx=-2.8, extra_dy=-1.3, extra_torso_rot=-1.6)[0]
+        sh_br = rig.desk_shoulder_positions(pose, rr, facing_left=True, desk_tilt_deg=2.0, extra_dx=2.8, extra_dy=1.3, extra_torso_rot=1.6)[0]
+        self.assertGreater(math.hypot(sh_br.x() - sh_tl.x(), sh_br.y() - sh_tl.y()), 4.5, "Shoulders must follow mouse/lean motion")
+        mp_right_up = _mouse_pos(pad_q, 1.0, 0.0)
+        mp_left_dn = _mouse_pos(pad_q, 0.0, 1.0)
+        self.assertLess(mp_right_up.x(), mp_left_dn.x(), "User mouse RIGHT must move facing Luna's mouse to viewer-LEFT")
+        self.assertGreater(mp_right_up.y(), mp_left_dn.y(), "User mouse UP/forward must move facing Luna's mouse toward viewer-DOWN")
+
+        # Verify ALL 8 accessories adapt cleanly & HOMU_PLUSH renders on TOP-LEFT desk corner even when show_props=False
+        all_accs = tuple(a for a in AccessoryId if a != AccessoryId.NONE)
+        arr_all8 = _render_desk(
+            s_fast,
+            accs=all_accs,
+            bands=[0.8] * 8,
+            energy=0.8,
+            weather="rain",
+            show_props=False,
+        )
+        self.assertGreater(int((arr_all8[:, :, 3] > 200).sum()), 30000)
+        left_homu_crop = arr_all8[180:268, 36:116]
+        homu_yellow = (
+            (left_homu_crop[:, :, 2] > 205)
+            & (left_homu_crop[:, :, 1] > 165)
+            & (left_homu_crop[:, :, 0] < 120)
+            & (left_homu_crop[:, :, 3] > 200)
+        )
+        self.assertGreater(int(homu_yellow.sum()), 120, "HOMU_PLUSH accessory missing on top-left desk corner when show_props=False")
+
+        # Hit-test check
+        self.assertTrue(DeskModeRenderer.is_interactive_at(QPointF(200.0, 140.0), DESK_BASE_W, DESK_BASE_H))
+        self.assertTrue(DeskModeRenderer.is_interactive_at(QPointF(200.0, 290.0), DESK_BASE_W, DESK_BASE_H))
+        self.assertFalse(DeskModeRenderer.is_interactive_at(QPointF(8.0, 8.0), DESK_BASE_W, DESK_BASE_H))
+
+        # 5. PetWindow.set_pet_mode anchor preservation (400x360 <-> 410x470) & _poll_typing_rhythm guard
+        audio = AudioEngine()
+        try:
+            pet = PetWindow(
+                sprites=SpriteBank(),
+                animator=PetAnimator(),
+                vfx=VfxEngine(),
+                audio=audio,
+                on_headpat=lambda: None,
+                on_poke=lambda _s: None,
+                on_drag_start=lambda: None,
+                on_drag_end=lambda: None,
+                on_right_click=lambda _p: None,
+                on_open_bond=lambda: None,
+                on_anchor_moved=lambda _x, _y: None,
+            )
+            pet.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            old_bottom = pet.y() + pet.height()
+            old_cx = pet.x() + pet.width() / 2.0
+            pet.set_pet_mode("desk")
+            self.assertEqual((pet.width(), pet.height()), (400, 360))
+            self.assertAlmostEqual(pet.y() + pet.height(), old_bottom, delta=12.0)
+            self.assertAlmostEqual(pet.x() + pet.width() / 2.0, old_cx, delta=28.0)
+
+            with patch("ui.pet_window.ctypes.windll.user32.GetAsyncKeyState") as mock_gaks:
+                pet._poll_typing_rhythm()
+                mock_gaks.assert_not_called()
+
+            pet.set_pet_mode("full")
+            self.assertEqual((pet.width(), pet.height()), (410, 470))
+            pet.close()
+        finally:
+            audio.close()
+
+        # 6. Standalone Desk Module Tab in CompanionDrawer (separated from 互动玩法)
+        from ui.drawer import CompanionDrawer
+
+        drawer = CompanionDrawer(
+            on_send_chat=lambda _t: None,
+            on_peek=lambda: None,
+            on_replay_line=lambda _t: None,
+            on_play_gallery=lambda _i: None,
+            on_feed_snack=lambda _k: None,
+            on_set_accessory=lambda _a: None,
+            on_cute_action=lambda _k: None,
+            on_start_focus=lambda _m: None,
+            on_stop_focus=lambda: None,
+            on_save_config=lambda _d: None,
+            on_scale_preview=lambda _s: None,
+        )
+        try:
+            self.assertIn("desk", drawer._tab_buttons)
+            drawer.switch_tab("games")
+            self.assertEqual(drawer._stack.currentIndex(), 2)
+            drawer.switch_tab("desk")
+            self.assertEqual(drawer._stack.currentIndex(), 3)
+            self.assertNotIn("desk_mode", drawer._action_buttons)
+            self.assertIn("music_react", drawer._action_buttons)
+        finally:
+            drawer.close()
+
+        # 7. ConfigStore.record_desk_inputs daily rollover & 500-input milestone XP (+3)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(pathlib.Path(tmp))
+            xp0 = store.get_state().affection_xp
+            st1, m1 = store.record_desk_inputs(200, 100, today_str="2026-12-27")
+            self.assertEqual(st1.desk_today_keys + st1.desk_today_clicks, 300)
+            self.assertFalse(m1)
+            self.assertEqual(st1.affection_xp, xp0)
+
+            st2, m2 = store.record_desk_inputs(150, 100, today_str="2026-12-27")
+            self.assertEqual(st2.desk_today_keys + st2.desk_today_clicks, 550)
+            self.assertTrue(m2)
+            self.assertEqual(st2.affection_xp, xp0 + 3)
+
+            st3, m3 = store.record_desk_inputs(10, 5, today_str="2026-12-28")
+            self.assertFalse(m3)
+            self.assertEqual((st3.desk_today_keys, st3.desk_today_clicks), (10, 5))
+            self.assertEqual(st3.desk_total_inputs, 565)
 
 
 if __name__ == "__main__":

@@ -111,6 +111,10 @@ class AppConfig:
     weather_city: str = ""
     user_birthday: str = ""      # "MM-DD", e.g. "05-20"
     late_night_sleepy_enabled: bool = True
+    pet_mode: str = "full"       # "full" | "desk"
+    desk_show_counter: bool = True
+    desk_show_props: bool = True
+    music_react_enabled: bool = True
     has_api_key: bool = False
 
 
@@ -143,6 +147,10 @@ class BondState:
     rps_draws: int = 0
     quiz_correct: int = 0
     quiz_total: int = 0
+    desk_counter_date: str = ""
+    desk_today_keys: int = 0
+    desk_today_clicks: int = 0
+    desk_total_inputs: int = 0
     unlocked_lines: List[str] = field(default_factory=lambda: ["official_memory", "greet_hello"])
     chat_history: List[Dict[str, Any]] = field(default_factory=list)
 

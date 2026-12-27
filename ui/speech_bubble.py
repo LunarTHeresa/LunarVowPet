@@ -53,6 +53,10 @@ class SpeechBubble(QWidget):
 
         self._replay_rect = QRectF()
         self._close_rect = QRectF()
+        self._click_through = False
+        self._body_font = QFont("Microsoft YaHei UI", 10)
+        self._badge_font = QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold)
+        self._sym_font = QFont("Segoe UI Symbol", 9)
 
         self._tick = QTimer(self)
         self._tick.setInterval(33)
@@ -93,9 +97,27 @@ class SpeechBubble(QWidget):
         if self.isVisible():
             self._reposition()
 
+    def set_click_through(self, enabled: bool) -> None:
+        """Make bubble click-transparent during real-time desktop games so it never steals clicks/focus."""
+        en = bool(enabled)
+        if en == self._click_through:
+            return
+        self._click_through = en
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, en)
+        try:
+            import ctypes
+
+            hwnd = int(self.winId())
+            ex_style = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
+            if en:
+                ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex_style | 0x00000020)
+            else:
+                ctypes.windll.user32.SetWindowLongW(hwnd, -20, ex_style & ~0x00000020)
+        except Exception:
+            pass
+
     def _relayout(self) -> None:
-        body_font = QFont("Microsoft YaHei UI", 10)
-        fm = QFontMetrics(body_font)
+        fm = QFontMetrics(self._body_font)
         max_bubble_h = 320
         overhead_h = 82  # card padding + header row + breathing margin
         text_rect = fm.boundingRect(0, 0, 296, 800, Qt.TextFlag.TextWordWrap, self._full_text)
@@ -263,8 +285,7 @@ class SpeechBubble(QWidget):
         painter.drawPath(tail)
 
         # Header row: Mood badge + 5-band audio equalizer + Replay + Close
-        badge_font = QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold)
-        painter.setFont(badge_font)
+        painter.setFont(self._badge_font)
         painter.setPen(ACCENT_GOLD)
         painter.drawText(QRectF(card.left() + 16, card.top() + 10, 120, 18), Qt.AlignmentFlag.AlignLeft, f"✦ {self._mood.label_zh}")
 
@@ -281,7 +302,7 @@ class SpeechBubble(QWidget):
         # Replay & Close mini icons with soft hover pill highlight
         self._replay_rect = QRectF(card.right() - 56, card.top() + 7, 22, 20)
         self._close_rect = QRectF(card.right() - 32, card.top() + 7, 22, 20)
-        painter.setFont(QFont("Segoe UI Symbol", 9))
+        painter.setFont(self._sym_font)
         for key, rect, glyph in (("replay", self._replay_rect, "↻"), ("close", self._close_rect, "✕")):
             hot = self._hover_btn == key
             if hot:
@@ -297,7 +318,7 @@ class SpeechBubble(QWidget):
 
         # Body dialogue text (typewriter)
         painter.setPen(TEXT_PRIMARY)
-        painter.setFont(QFont("Microsoft YaHei UI", 10))
+        painter.setFont(self._body_font)
         visible = self._display_text[: self._shown_chars]
         painter.drawText(
             QRectF(card.left() + 16, card.top() + 36, card.width() - 32, card.height() - 42),

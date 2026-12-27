@@ -54,6 +54,9 @@ HIDDEN_IMPORTS: Tuple[str, ...] = (
     "ui.ball_window",
     "ui.radial_menu",
     "services.http_lite",
+    "services.input_monitor",
+    "services.audio_react_service",
+    "engine.desk_renderer",
     "engine.homu_rig",
 )
 
@@ -123,6 +126,7 @@ def _runtime_data_pairs() -> List[Tuple[pathlib.Path, str]]:
         (ROOT / "assets" / "accessories" / "gothic_umbrella_front.png", "assets/accessories"),
         (ROOT / "assets" / "accessories" / "gothic_umbrella_back.png", "assets/accessories"),
         (ROOT / "assets" / "rig", "assets/rig"),
+        (ROOT / "assets" / "desk", "assets/desk"),
         (ROOT / "assets" / "homu", "assets/homu"),
         (ROOT / "assets" / "voice" / "manifest.json", "assets/voice"),
         (ROOT / "assets" / "voice" / "lines", "assets/voice/lines"),

@@ -23,10 +23,14 @@ from engine.audio_engine import AudioEngine
 from engine.rig_renderer import ChibiRigRenderer
 from engine.sprite_bank import SpriteBank
 from engine.vfx import VfxEngine
+from services.audio_react_service import MusicReactSnapshot
 from services.window_watcher import get_idle_seconds, get_last_input_tick, list_real_user_windows
 from ui.theme import ACCENT_CRIMSON, ACCENT_GOLD, BG_DARK_TOP, TEXT_PRIMARY, disable_win11_dwm_frame, enforce_fixed_widget_size
 
 if TYPE_CHECKING:
+    from engine.desk_renderer import DeskModeRenderer
+    from services.audio_react_service import AudioReactService
+    from services.input_monitor import DeskInputMonitor, DeskInputSnapshot
     from ui.badminton_game import DesktopBadmintonSession
     from ui.ball_window import DesktopBallWindow, DesktopButterflyWindow, DesktopLaserWindow
 
@@ -62,6 +66,7 @@ class PetWindow(QWidget):
         on_laser_pounced: Optional[Callable[[int], None]] = None,
         on_laser_stopped: Optional[Callable[[], None]] = None,
         on_badminton_stopped: Optional[Callable[[], None]] = None,
+        on_desk_inputs_flush: Optional[Callable[[int, int], None]] = None,
     ) -> None:
         super().__init__(None)
         self._sprites = sprites
@@ -87,6 +92,22 @@ class PetWindow(QWidget):
         self._on_laser_pounced = on_laser_pounced
         self._on_laser_stopped = on_laser_stopped
         self._on_badminton_stopped = on_badminton_stopped
+        self._on_desk_inputs_flush = on_desk_inputs_flush
+
+        self._pet_mode = "full"
+        self._desk_renderer: Optional["DeskModeRenderer"] = None
+        self._input_monitor: Optional["DeskInputMonitor"] = None
+        self._audio_react: Optional["AudioReactService"] = None
+        self._desk_show_counter = True
+        self._desk_show_props = True
+        self._desk_today_total = 0
+        self._pending_desk_keys = 0
+        self._pending_desk_clicks = 0
+        self._last_desk_flush_ts = time.monotonic()
+        self._last_desk_snap: Optional["DeskInputSnapshot"] = None
+        self._music_snap = MusicReactSnapshot()
+        self._last_music_emote_ts = 0.0
+        self._last_fast_typing_ts = 0.0
 
         self._scale = 1.0
         self._target_w = 410
@@ -242,8 +263,12 @@ class PetWindow(QWidget):
         dpr = float(scr.devicePixelRatio()) if scr is not None else 1.0
         self._rig.set_render_scale(self._scale, dpr)
         self._sprites.rebuild_cache(self._scale)
-        cw = int(round(410 * self._scale))
-        ch = int(round(470 * self._scale))
+        if self._pet_mode == "desk":
+            base_w, base_h = 400, 360
+        else:
+            base_w, base_h = 410, 470
+        cw = int(round(base_w * self._scale))
+        ch = int(round(base_h * self._scale))
         self._target_w = cw
         self._target_h = ch
         self.setFixedSize(cw, ch)
@@ -251,6 +276,69 @@ class PetWindow(QWidget):
         self._vfx.resize(cw, ch)
         self._vfx.set_scale(self._scale)
         self._emit_anchor()
+
+    @property
+    def pet_mode(self) -> str:
+        return self._pet_mode
+
+    @property
+    def is_desk_mode(self) -> bool:
+        return self._pet_mode == "desk"
+
+    def _ensure_desk_renderer(self) -> "DeskModeRenderer":
+        if self._desk_renderer is None:
+            from engine.desk_renderer import DeskModeRenderer
+
+            self._desk_renderer = DeskModeRenderer()
+        return self._desk_renderer
+
+    def set_input_monitor(self, monitor: Optional["DeskInputMonitor"]) -> None:
+        self._input_monitor = monitor
+
+    def set_audio_react(self, svc: Optional["AudioReactService"]) -> None:
+        self._audio_react = svc
+        if svc is None:
+            self._music_snap = MusicReactSnapshot()
+            self._animator.set_music_state(False, 0.0, 0.0)
+
+    def set_desk_options(self, show_counter: bool, show_props: bool) -> None:
+        self._desk_show_counter = bool(show_counter)
+        self._desk_show_props = bool(show_props)
+        self.update()
+
+    def set_desk_today_total(self, total: int) -> None:
+        self._desk_today_total = max(0, int(total))
+
+    def flush_pending_desk_inputs(self) -> None:
+        if (self._pending_desk_keys > 0 or self._pending_desk_clicks > 0) and self._on_desk_inputs_flush is not None:
+            kd, cd = self._pending_desk_keys, self._pending_desk_clicks
+            self._pending_desk_keys = 0
+            self._pending_desk_clicks = 0
+            self._last_desk_flush_ts = time.monotonic()
+            self._on_desk_inputs_flush(kd, cd)
+
+    def set_pet_mode(self, mode: str) -> None:
+        clean = "desk" if str(mode or "").strip().lower() == "desk" else "full"
+        if clean == self._pet_mode:
+            return
+        old_bottom = self.y() + self.height()
+        old_cx = self.x() + self.width() / 2.0
+        self._pet_mode = clean
+        if clean == "desk":
+            self._perch_hwnd = None
+            self._physics_active = False
+            self._physics_reason = ""
+            self._animator.clear_special_states()
+            self._ensure_desk_renderer()
+        else:
+            self.flush_pending_desk_inputs()
+        self._last_hit_test_mood = None
+        self._apply_scale(self._scale)
+        self.move(int(old_cx - self.width() / 2.0), int(old_bottom - self.height()))
+        self._clamp_to_screen()
+        self._sync_pos_f()
+        self._emit_anchor()
+        self.update()
 
     def _sync_pos_f(self) -> None:
         self._pos_fx = float(self.x())
@@ -318,9 +406,16 @@ class PetWindow(QWidget):
         self._bd_vx = 0.0
         self._bd_hop_y = 0.0
         self._bd_hop_vy = 0.0
+        self._bd_anchor_pos = (-99999, -99999)
+        self._bd_anchor_tick = 0
         if not enabled_b:
             self._animator.set_badminton_mode(False)
         else:
+            # Flush any stale Win32 Esc edge bit before entering badminton
+            try:
+                ctypes.windll.user32.GetAsyncKeyState(0x1B)
+            except Exception:
+                pass
             if self._toy_mode:
                 self.set_toy_mode(False)
             if self._laser_mode:
@@ -697,6 +792,10 @@ class PetWindow(QWidget):
         return QRectF((self.width() - pw) / 2.0, self.height() - ph - 6.0, pw, ph)
 
     def anchor_point_global(self) -> tuple[int, int]:
+        if self._pet_mode == "desk":
+            has_head = any(a not in (AccessoryId.NONE, AccessoryId.HOMU_PLUSH) for a in self._accessories)
+            top_pad = 36.0 * self._scale if has_head else 62.0 * self._scale
+            return int(self.x() + self.width() / 2), int(self.y() + top_pad)
         sr = self._sprite_rect()
         # Snug anchor just above Luna's real hair crown/halo (compensating 768x960 top transparent margin)
         has_head = any(a not in (AccessoryId.NONE, AccessoryId.HOMU_PLUSH) for a in self._accessories)
@@ -704,6 +803,8 @@ class PetWindow(QWidget):
         return int(self.x() + self.width() / 2), int(self.y() + sr.top() + top_pad)
 
     def anchor_bottom_global(self) -> int:
+        if self._pet_mode == "desk":
+            return int(self.y() + self.height() - 12.0 * self._scale)
         sr = self._sprite_rect()
         return int(self.y() + sr.bottom())
 
@@ -716,6 +817,8 @@ class PetWindow(QWidget):
             return True
         if self._hover_alpha > 0.25 and self._pill_rect().contains(local_pt):
             return True
+        if self._pet_mode == "desk":
+            return self._ensure_desk_renderer().is_interactive_at(local_pt, self.width(), self.height())
         sr = self._sprite_rect()
         if sr.contains(local_pt):
             offsets = ((0.0, 0.0),)
@@ -764,7 +867,13 @@ class PetWindow(QWidget):
 
     def _poll_typing_rhythm(self) -> None:
         """Detect count-only typing rhythm via Win32 LSB bit (zero keystroke logging)."""
-        if not self._typing_react_enabled or self._drag_active or self._animator.locked_mood is not None:
+        if (
+            self._pet_mode == "desk"
+            or self._badminton_mode
+            or not self._typing_react_enabled
+            or self._drag_active
+            or self._animator.locked_mood is not None
+        ):
             return
         try:
             tick = get_last_input_tick()
@@ -922,7 +1031,14 @@ class PetWindow(QWidget):
             or self._animator.is_active_motion
             or self._vfx.has_burst
             or self._audio.is_speaking
+            or self._music_snap.active
+            or bool(self._pet_mode == "desk" and self._last_desk_snap is not None and self._last_desk_snap.is_active)
         )
+        if self._pet_mode == "desk" and self._last_desk_snap is not None and self._last_desk_snap.is_active:
+            target_desk = 33 if self._perf_mode == PerfMode.ECO else 16
+            if self._render_timer.interval() != target_desk:
+                self._render_timer.setInterval(target_desk)
+            return
         if self._perf_mode == PerfMode.ULTRA:
             target_ms = 16
         elif self._fullscreen_throttled and not active:
@@ -952,6 +1068,64 @@ class PetWindow(QWidget):
         patrolling = False
         walk_speed = 1.0
         geo = self._get_cached_geo()
+
+        # Poll WASAPI system music rhythm (works in both Full & Desk modes)
+        if self._audio_react is not None:
+            self._music_snap = self._audio_react.snapshot()
+            self._animator.set_music_state(
+                self._music_snap.active,
+                self._music_snap.rms,
+                self._music_snap.beat_pulse,
+            )
+            if (
+                self._music_snap.active
+                and self._music_snap.beat_pulse > 0.72
+                and not self._drag_active
+                and not self._badminton_mode
+                and (time.monotonic() - self._last_music_emote_ts) >= 4.5
+            ):
+                self._last_music_emote_ts = time.monotonic()
+                ex_m = self.width() * 0.5 + 70.0 * self._scale
+                ey_m = (56.0 if self._pet_mode == "desk" else 130.0) * self._scale
+                self._vfx.spawn_emote("♪", ex_m, ey_m, life=1.6)
+        elif self._music_snap.active:
+            self._music_snap = MusicReactSnapshot()
+            self._animator.set_music_state(False, 0.0, 0.0)
+
+        # Desk Mode branch: sync real-time keyboard/mouse zones cleanly and bypass wandering/physics
+        if self._pet_mode == "desk":
+            desk_r = self._ensure_desk_renderer()
+            if self._input_monitor is not None:
+                gp = QCursor.pos()
+                scr_d = QGuiApplication.screenAt(gp) or QGuiApplication.primaryScreen()
+                srect = scr_d.geometry() if scr_d else None
+                rect_t = (srect.left(), srect.top(), srect.width(), srect.height()) if srect else (0, 0, 1920, 1080)
+                snap_d = self._input_monitor.poll(dt, float(gp.x()), float(gp.y()), rect_t)
+                self._last_desk_snap = snap_d
+                desk_r.step(dt, snap_d)
+                if snap_d.keys_delta or snap_d.clicks_delta:
+                    self._pending_desk_keys += snap_d.keys_delta
+                    self._pending_desk_clicks += snap_d.clicks_delta
+                    self._desk_today_total += snap_d.keys_delta + snap_d.clicks_delta
+                    if (self._pending_desk_keys + self._pending_desk_clicks) >= 100 or (
+                        time.monotonic() - self._last_desk_flush_ts
+                    ) >= 20.0:
+                        self.flush_pending_desk_inputs()
+                elif (self._pending_desk_keys or self._pending_desk_clicks) and (
+                    time.monotonic() - self._last_desk_flush_ts
+                ) >= 20.0:
+                    self.flush_pending_desk_inputs()
+                if snap_d.is_fast_typing and (time.monotonic() - self._last_fast_typing_ts) >= 8.0:
+                    self._last_fast_typing_ts = time.monotonic()
+                    if self._animator.locked_mood is None and not self._drag_active:
+                        self._animator.set_mood(PetMood.CHEER, hold_sec=1.8, force=False)
+                        self._vfx.spawn_emote("✨", self.width() * 0.5 + 78.0 * self._scale, 56.0 * self._scale, life=1.3)
+            self._pose = self._animator.step(dt, voice_rms=self._audio.rms_level, patrol_active=False, walk_speed=1.0)
+            self._vfx.step(dt, self.width() * 0.5, self.height() * 0.44)
+            target_hover = 1.0 if (self._hovered or self._focus.active) else 0.0
+            self._hover_alpha += (target_hover - self._hover_alpha) * min(1.0, dt * 8.0)
+            self.update()
+            return
 
         # Follow perched foreground window dynamically or gracefully dismount if minimized/closed
         if self._animator.is_perching and self._perch_hwnd is not None and not self._drag_active:
@@ -1328,7 +1502,6 @@ class PetWindow(QWidget):
                     if (nx_f <= luna_min_x and self._bd_vx < 0.0) or (nx_f >= max_x and self._bd_vx > 0.0):
                         self._bd_vx = 0.0
                     self._move_f(nx_f, ny_f)
-                    self._emit_anchor()
                     patrolling = self._chase_moving
                     walk_speed = 1.62
 
@@ -1363,7 +1536,6 @@ class PetWindow(QWidget):
                     self._chase_moving = abs(self._bd_vx) > 35.0
                     nx_f = max(float(luna_min_x), min(float(max_x), self._pos_fx + self._bd_vx * dt))
                     self._move_f(nx_f, ny_f)
-                    self._emit_anchor()
                     patrolling = self._chase_moving
                     walk_speed = 1.10
             elif self._badminton.state in ("serve_pause", "player_serve"):
@@ -1376,7 +1548,6 @@ class PetWindow(QWidget):
                 self._chase_moving = abs(self._bd_vx) > 35.0
                 nx_f = max(float(luna_min_x), min(float(max_x), self._pos_fx + self._bd_vx * dt))
                 self._move_f(nx_f, ny_f)
-                self._emit_anchor()
                 patrolling = self._chase_moving
                 walk_speed = 1.12
             else:
@@ -1385,6 +1556,16 @@ class PetWindow(QWidget):
                 self._bd_vx = 0.0
                 nx_f = max(float(luna_min_x), min(float(max_x), self._pos_fx))
                 self._move_f(nx_f, ny_f)
+
+            self._bd_anchor_tick += 1
+            cur_ax, cur_ay = int(self.x()), int(self.y())
+            if (
+                abs(cur_ax - self._bd_anchor_pos[0]) >= 4
+                or abs(cur_ay - self._bd_anchor_pos[1]) >= 4
+                or self._bd_anchor_tick >= 4
+            ):
+                self._bd_anchor_pos = (cur_ax, cur_ay)
+                self._bd_anchor_tick = 0
                 self._emit_anchor()
 
         elif (
@@ -1621,7 +1802,11 @@ class PetWindow(QWidget):
 
         sr = self._sprite_rect()
         in_head = False
-        if sr.contains(local):
+        if self._pet_mode == "desk":
+            in_head = local.y() <= self.height() * 0.62 and self._ensure_desk_renderer().is_interactive_at(
+                local, self.width(), self.height()
+            )
+        elif sr.contains(local):
             nx = (local.x() - sr.left()) / max(1.0, sr.width())
             if self._facing_left:
                 nx = 1.0 - nx
@@ -1675,6 +1860,12 @@ class PetWindow(QWidget):
             self._snap_preview_y = None
             self._cursor_zone = ""
             if was_moved:
+                if self._pet_mode == "desk":
+                    self._clamp_to_screen()
+                    self._animator.end_drag()
+                    self._on_drag_end()
+                    self._emit_anchor()
+                    return
                 self._patrol_until = 0.0
                 self._patrol_next_ts = time.time() + random.uniform(16.0, 26.0)
                 screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
@@ -1827,6 +2018,66 @@ class PetWindow(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
+        blink = self._blink_amount(pose.time_sec, pose.curr_mood)
+        now_m = time.monotonic()
+        if pose.voice_rms >= 0.08:
+            self._talk_open_until = now_m + 0.075
+        mouth_open = now_m < self._talk_open_until
+
+        if self._pet_mode == "desk" and self._rig.ready:
+            from services.input_monitor import DeskInputSnapshot
+
+            desk_inp = self._last_desk_snap or DeskInputSnapshot()
+            self._ensure_desk_renderer().paint_desk(
+                painter=painter,
+                rig=self._rig,
+                vfx=self._vfx,
+                pose=pose,
+                inp=desk_inp,
+                width=self.width(),
+                height=self.height(),
+                accessories=self._accessories,
+                facing_left=self._facing_left,
+                mouth_open=mouth_open,
+                blink_amount=blink,
+                weather_effect=self._weather_effect,
+                music_bands=self._music_snap.bands,
+                music_energy=self._music_snap.rms if self._music_snap.active else 0.0,
+                show_counter=self._desk_show_counter,
+                show_props=self._desk_show_props,
+                today_total=self._desk_today_total,
+            )
+            sr = self._sprite_rect()
+            if time.time() < self._scale_hud_until:
+                painter.save()
+                badge = QRectF((self.width() - 96.0) / 2.0, 8.0, 96.0, 24.0)
+                painter.setBrush(BG_DARK_TOP)
+                painter.setPen(QPen(ACCENT_GOLD, 1.3))
+                painter.drawRoundedRect(badge, 10.0, 10.0)
+                painter.setFont(self._font_scale_hud)
+                painter.setPen(ACCENT_GOLD)
+                painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, f"🔍 {int(round(self._scale * 100))}%")
+                painter.restore()
+            if self._hover_alpha > 0.03:
+                painter.save()
+                painter.setOpacity(self._hover_alpha)
+                pill = self._pill_rect()
+                painter.setBrush(BG_DARK_TOP)
+                painter.setPen(QPen(ACCENT_CRIMSON, 1.1))
+                painter.drawRoundedRect(pill, 12.0, 12.0)
+                painter.setFont(self._font_pill_sm if self._scale < 0.72 else self._font_pill_md)
+                if self._focus.active:
+                    m, s = divmod(self._focus.remaining_sec, 60)
+                    label = f"⏱ {m:02d}:{s:02d} · Lv.{self._bond_level}"
+                    painter.setPen(ACCENT_GOLD)
+                else:
+                    label = f"桌案 · Lv.{self._bond_level} · {self._bond_title}"
+                    painter.setPen(TEXT_PRIMARY)
+                painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, label)
+                painter.restore()
+            painter.end()
+            return
+
         sr = self._sprite_rect()
         cx, cy = sr.center().x(), sr.center().y()
 
@@ -1842,12 +2093,15 @@ class PetWindow(QWidget):
             painter.restore()
 
         self._vfx.paint_back(painter, cx, cy, pose.aura_energy)
-
-        blink = self._blink_amount(pose.time_sec, pose.curr_mood)
-        now_m = time.monotonic()
-        if pose.voice_rms >= 0.08:
-            self._talk_open_until = now_m + 0.075
-        mouth_open = now_m < self._talk_open_until
+        if self._music_snap.active:
+            self._vfx.paint_music_spectrum(
+                painter,
+                cx,
+                cy,
+                self._music_snap.bands,
+                self._music_snap.rms,
+                desk_mode=False,
+            )
 
         if self._rig.ready:
             self._rig.paint_rig(

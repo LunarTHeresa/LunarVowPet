@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import math
 import random
 import time
 from collections import deque
-from typing import Callable, Deque, Optional, Set, Tuple
+from typing import Callable, Deque, Dict, Optional, Set, Tuple
 
 from PyQt6.QtCore import QObject, QPointF, QRect, QRectF, Qt, QTimer
 from PyQt6.QtGui import (
@@ -17,6 +18,7 @@ from PyQt6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QRadialGradient,
 )
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
@@ -84,6 +86,24 @@ def _make_click_through(widget: QWidget) -> None:
         pass
 
 
+def _disable_ime(widget: QWidget) -> None:
+    """Detach Windows IME context so pressing Shift to dash never invokes Pinyin input bar."""
+    try:
+        imm32 = ctypes.windll.imm32
+        imm32.ImmAssociateContext.argtypes = [wintypes.HWND, wintypes.HANDLE]
+        imm32.ImmAssociateContext.restype = wintypes.HANDLE
+        imm32.ImmAssociateContext(wintypes.HWND(int(widget.winId())), None)
+    except Exception:
+        pass
+
+
+def _vk_down(vk: int) -> bool:
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
+    except Exception:
+        return False
+
+
 class BadmintonInputShield(QWidget):
     """Game-priority focus & input capture overlay (keyboard footwork + optional mouse swings, zero timer repaints)."""
 
@@ -127,6 +147,7 @@ class BadmintonInputShield(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+        self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled, False)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -145,22 +166,50 @@ class BadmintonInputShield(QWidget):
         self._jump_edge = False
 
     def move_dir(self) -> int:
+        if self.isVisible():
+            left_win = _vk_down(0x41) or _vk_down(0x25)    # A / Left
+            right_win = _vk_down(0x44) or _vk_down(0x27)   # D / Right
+            if not left_win:
+                self._held.discard(int(Qt.Key.Key_A))
+                self._held.discard(int(Qt.Key.Key_Left))
+            if not right_win:
+                self._held.discard(int(Qt.Key.Key_D))
+                self._held.discard(int(Qt.Key.Key_Right))
+            return (1 if right_win else 0) - (1 if left_win else 0)
         left = int(Qt.Key.Key_A) in self._held or int(Qt.Key.Key_Left) in self._held
         right = int(Qt.Key.Key_D) in self._held or int(Qt.Key.Key_Right) in self._held
         return (1 if right else 0) - (1 if left else 0)
 
     def down_held(self) -> bool:
+        if self.isVisible():
+            down_win = _vk_down(0x53) or _vk_down(0x28)    # S / Down
+            if not down_win:
+                self._held.discard(int(Qt.Key.Key_S))
+                self._held.discard(int(Qt.Key.Key_Down))
+            return down_win
         return int(Qt.Key.Key_S) in self._held or int(Qt.Key.Key_Down) in self._held
 
     def consume_jump(self) -> bool:
         if self._jump_edge:
             self._jump_edge = False
             return True
+        if self.isVisible():
+            up_win = _vk_down(0x57) or _vk_down(0x26)      # W / Up
+            if not up_win:
+                self._held.discard(int(Qt.Key.Key_W))
+                self._held.discard(int(Qt.Key.Key_Up))
+            return up_win
         return int(Qt.Key.Key_W) in self._held or int(Qt.Key.Key_Up) in self._held
+
+    def is_charge_physically_held(self) -> bool:
+        if not self.isVisible():
+            return True
+        return _vk_down(0x20) or _vk_down(0x4A) or _vk_down(0x01)  # Space / J / LMB
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
         disable_win11_dwm_frame(self)
+        _disable_ime(self)
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
@@ -256,10 +305,16 @@ class BadmintonCourtWindow(QWidget):
         self._net_shake = 0.0
         self._net_shake_phase = 0.0
         self._boundary_flash = 0.0
+        self._visual_accum = 0.0
         self._banner_text = ""
         self._banner_accent = "gold"
         self._banner_persist = False
         self._banner_until = 0.0
+        self._bg_cache: Optional[QPixmap] = None
+        self._font_out = QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold)
+        self._font_zone = QFont("Microsoft YaHei UI", 10, QFont.Weight.DemiBold)
+        self._font_banner_lg = QFont("Microsoft YaHei UI", 11, QFont.Weight.Bold)
+        self._font_banner_sm = QFont("Microsoft YaHei UI", 10, QFont.Weight.Bold)
         self.setFixedSize(self._fixed_w, self._fixed_h)
 
     def showEvent(self, event) -> None:  # type: ignore[override]
@@ -298,70 +353,28 @@ class BadmintonCourtWindow(QWidget):
         self._net_height = max(72.0, min(self._local_floor_y - 52.0, float(net_height)))
         self._net_shake = 0.0
         self._boundary_flash = 0.0
+        self._visual_accum = 0.0
+        self._rebuild_bg_cache()
         self.update()
 
-    def trigger_net_shake(self, intensity: float = 1.0) -> None:
-        self._net_shake = min(1.4, max(self._net_shake, float(intensity)))
-        self.update()
-
-    def trigger_boundary_flash(self) -> None:
-        prev = self._boundary_flash
-        self._boundary_flash = 1.0
-        if prev < 0.85:
-            self.update()
-
-    def show_banner(
-        self,
-        text: str,
-        accent: str = "gold",
-        persist: bool = False,
-        duration: float = 1.35,
-    ) -> None:
-        self._banner_text = str(text or "")
-        self._banner_accent = accent
-        self._banner_persist = bool(persist)
-        self._banner_until = 0.0 if persist else (time.time() + max(0.3, float(duration)))
-        self.update()
-
-    def clear_banner(self) -> None:
-        if self._banner_text or self._banner_persist:
-            self._banner_text = ""
-            self._banner_persist = False
-            self._banner_until = 0.0
-            self.update()
-
-    def step_visuals(self, dt: float) -> None:
-        dirty = False
-        if self._net_shake > 0.005:
-            self._net_shake_phase += dt * 42.0
-            self._net_shake = max(0.0, self._net_shake - dt * 2.4)
-            dirty = True
-        if self._boundary_flash > 0.005:
-            self._boundary_flash = max(0.0, self._boundary_flash - dt * 3.2)
-            dirty = True
-        if self._banner_text and not self._banner_persist and time.time() >= self._banner_until:
-            self._banner_text = ""
-            self._banner_until = 0.0
-            dirty = True
-        if dirty:
-            self.update()
-
-    def paintEvent(self, _event) -> None:  # type: ignore[override]
-        p = QPainter(self)
+    def _rebuild_bg_cache(self) -> None:
+        if self._fixed_w <= 2 or self._fixed_h <= 2:
+            self._bg_cache = None
+            return
+        pm = QPixmap(self._fixed_w, self._fixed_h)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         left = self._local_left
         right = self._local_right
         nx = self._local_net_x
         fy = self._local_floor_y
-        net_top_y = fy - self._net_height
-
         back_y = fy - 38.0
         front_y = fy + 9.0
         inset = min(38.0, (right - left) * 0.03)
 
-        out_font = QFont("Microsoft YaHei UI", 8, QFont.Weight.Bold)
-        p.setFont(out_font)
+        p.setFont(self._font_out)
         if left > 24.0:
             p.fillRect(QRectF(8.0, back_y + 4.0, left - 10.0, front_y - back_y - 6.0), QColor(24, 10, 18, 72))
             p.setPen(QColor(255, 160, 182, 118))
@@ -411,14 +424,81 @@ class BadmintonCourtWindow(QWidget):
         p.setPen(QPen(QColor(255, 230, 196, 130), 1.6, Qt.PenStyle.DashLine))
         p.drawLine(QPointF(nx, back_y), QPointF(nx, front_y))
 
-        zone_font = QFont("Microsoft YaHei UI", 10, QFont.Weight.DemiBold)
-        p.setFont(zone_font)
+        p.setFont(self._font_zone)
         l_mid = left + (nx - left) * 0.5
         r_mid = nx + (right - nx) * 0.5
         p.setPen(QColor(255, 228, 186, 170))
         p.drawText(QRectF(l_mid - 90.0, back_y + 10.0, 180.0, 26.0), Qt.AlignmentFlag.AlignCenter, "你的半场 · 吼姆")
         p.setPen(QColor(255, 192, 214, 175))
         p.drawText(QRectF(r_mid - 70.0, back_y + 10.0, 140.0, 26.0), Qt.AlignmentFlag.AlignCenter, "月下半场")
+        p.end()
+        self._bg_cache = pm
+
+    def trigger_net_shake(self, intensity: float = 1.0) -> None:
+        self._net_shake = min(1.4, max(self._net_shake, float(intensity)))
+        self.update()
+
+    def trigger_boundary_flash(self) -> None:
+        prev = self._boundary_flash
+        self._boundary_flash = 1.0
+        if prev < 0.85:
+            self.update()
+
+    def show_banner(
+        self,
+        text: str,
+        accent: str = "gold",
+        persist: bool = False,
+        duration: float = 1.35,
+    ) -> None:
+        self._banner_text = str(text or "")
+        self._banner_accent = accent
+        self._banner_persist = bool(persist)
+        self._banner_until = 0.0 if persist else (time.time() + max(0.3, float(duration)))
+        self.update()
+
+    def clear_banner(self) -> None:
+        if self._banner_text or self._banner_persist:
+            self._banner_text = ""
+            self._banner_persist = False
+            self._banner_until = 0.0
+            self.update()
+
+    def step_visuals(self, dt: float) -> None:
+        dirty = False
+        if self._net_shake > 0.005:
+            self._net_shake_phase += dt * 42.0
+            self._net_shake = max(0.0, self._net_shake - dt * 2.4)
+            dirty = True
+        if self._boundary_flash > 0.005:
+            self._boundary_flash = max(0.0, self._boundary_flash - dt * 3.2)
+            dirty = True
+        if self._banner_text and not self._banner_persist and time.time() >= self._banner_until:
+            self._banner_text = ""
+            self._banner_until = 0.0
+            self._visual_accum = 0.0
+            self.update()
+            return
+        if dirty:
+            self._visual_accum += dt
+            if self._visual_accum >= 0.032:
+                self._visual_accum = 0.0
+                self.update()
+        else:
+            self._visual_accum = 0.0
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self._bg_cache is None and self._fixed_w > 2 and self._fixed_h > 2:
+            self._rebuild_bg_cache()
+        if self._bg_cache is not None:
+            p.drawPixmap(0, 0, self._bg_cache)
+
+        nx = self._local_net_x
+        fy = self._local_floor_y
+        net_top_y = fy - self._net_height
 
         if self._boundary_flash > 0.01:
             b_alpha = int(170 * min(1.0, self._boundary_flash))
@@ -483,7 +563,7 @@ class BadmintonCourtWindow(QWidget):
             paint_gothic_card(p, pill, radius=11.0, show_bow=False)
             txt_c = QColor(255, 168, 186) if self._banner_accent == "crimson" else QColor(255, 224, 152)
             p.setPen(txt_c)
-            p.setFont(QFont("Microsoft YaHei UI", 11 if self._banner_persist else 10, QFont.Weight.Bold))
+            p.setFont(self._font_banner_lg if self._banner_persist else self._font_banner_sm)
             p.drawText(pill, Qt.AlignmentFlag.AlignCenter, self._banner_text)
 
         p.end()
@@ -862,20 +942,24 @@ class BadmintonHudWindow(QWidget):
         lay.addWidget(self._state_lbl)
 
         self._diff_btn = QPushButton("标准")
+        self._diff_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._diff_btn.setToolTip("切换难度：休闲 / 标准 / 血月")
         self._diff_btn.clicked.connect(lambda: self._on_cycle_difficulty() if self._on_cycle_difficulty else None)
         lay.addWidget(self._diff_btn)
 
         self._lock_btn = QPushButton("🔒 控屏")
+        self._lock_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._lock_btn.setToolTip("Tab 切换游戏独占按键 / 释放桌面点击")
         self._lock_btn.clicked.connect(lambda: self._on_toggle_mouse_lock() if self._on_toggle_mouse_lock else None)
         lay.addWidget(self._lock_btn)
 
         self._rematch_btn = QPushButton("🔄 再来一局")
+        self._rematch_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._rematch_btn.clicked.connect(lambda: self._on_rematch() if self._on_rematch else None)
         lay.addWidget(self._rematch_btn)
 
         stop_btn = QPushButton("✕ 结束")
+        stop_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         stop_btn.setStyleSheet(
             "QPushButton { background: rgba(178, 28, 66, 225); color: #FFF2F6; border: 1px solid #F6CF8C; "
             "border-radius: 7px; padding: 3px 9px; font-size: 11px; font-weight: 700; }"
@@ -1032,6 +1116,7 @@ class DesktopBadmintonSession(QObject):
         # Swing timing, charge, drop & hit-stop
         self._charging = False
         self._charge_level = 0.0
+        self._charge_started_ts = 0.0
         self._charge_max_notified = False
         self._swing_window_until = 0.0
         self._swing_window_charge = 0.0
@@ -1039,6 +1124,13 @@ class DesktopBadmintonSession(QObject):
         self._drop_window_until = 0.0
         self._right_drop_held = False
         self._hitstop_left = 0.0
+
+        # O(1) ballistic landing prediction cache (invalidated per shot & direct shuttle mutation)
+        self._shot_seq = 0
+        self._pred_shot_seq = -1
+        self._pred_expected_gx = 0.0
+        self._pred_expected_vx = 0.0
+        self._pred_map: Dict[int, float] = {}
 
         self._timer = QTimer(self)
         self._timer.setInterval(16)
@@ -1142,6 +1234,8 @@ class DesktopBadmintonSession(QObject):
         self.hud.set_difficulty_label(str(DIFFICULTY_PROFILES[diff]["label"]))
         if self._active:
             self.court.show_banner(f"难度：{DIFFICULTY_PROFILES[diff]['label']}模式", accent="gold", duration=1.1)
+            if self._mouse_locked and self._show_windows:
+                self.input_shield.setFocus()
         if self._on_difficulty_changed:
             self._on_difficulty_changed(diff)
 
@@ -1236,6 +1330,7 @@ class DesktopBadmintonSession(QObject):
             return
         self._charging = True
         self._charge_level = 0.0
+        self._charge_started_ts = time.time()
         self._charge_max_notified = False
 
     def release_swing(self) -> None:
@@ -1372,6 +1467,7 @@ class DesktopBadmintonSession(QObject):
         self.input_shield._fixed_w = 1
         self.input_shield._fixed_h = 1
         self.input_shield.setFixedSize(1, 1)
+        self.court._bg_cache = None
         self.court._fixed_w = 1
         self.court._fixed_h = 1
         self.court.setFixedSize(1, 1)
@@ -1508,6 +1604,7 @@ class DesktopBadmintonSession(QObject):
             self.shuttle.fx_style = "normal"
             badge = "↗ 高远发球！"
 
+        self._invalidate_prediction_cache()
         self.shuttle.angle_deg = math.degrees(math.atan2(self.shuttle.vy, self.shuttle.vx))
         self.shuttle.sync_pos()
         self.hud.set_score(self._rally, self._player_score, self._luna_score, self._best_rally, badge=badge)
@@ -1537,6 +1634,7 @@ class DesktopBadmintonSession(QObject):
             self.shuttle.gx, self.shuttle.gy, target_x, floor_y, self.net_x, self.net_top_y, -930.0, min_net_clear=70.0, max_vx=1240.0
         )
         self.shuttle.vx, self.shuttle.vy = vx, vy
+        self._invalidate_prediction_cache()
         self.shuttle.angle_deg = math.degrees(math.atan2(self.shuttle.vy, self.shuttle.vx))
         self.shuttle.sync_pos()
         self.hud.set_score(self._rally, self._player_score, self._luna_score, self._best_rally, badge="月下发球，注意站位~")
@@ -1591,6 +1689,7 @@ class DesktopBadmintonSession(QObject):
             self.shuttle.vx, self.shuttle.vy = vx, vy
             badge = f"🏸 月下高远回击 ({self._rally}拍)"
 
+        self._invalidate_prediction_cache()
         self.shuttle.angle_deg = math.degrees(math.atan2(self.shuttle.vy, self.shuttle.vx))
         self.hud.set_score(self._rally, self._player_score, self._luna_score, self._best_rally, badge=badge)
         if self._on_luna_hit:
@@ -1688,13 +1787,21 @@ class DesktopBadmintonSession(QObject):
         self.shuttle.vy = min(_MAX_FALL, (self.shuttle.vy + _GRAVITY * dt) * math.exp(-_DRAG_Y * dt))
         self.shuttle.gx += self.shuttle.vx * dt
         self.shuttle.gy += self.shuttle.vy * dt
+        now = time.time()
+        if not (
+            math.isfinite(self.shuttle.gx)
+            and math.isfinite(self.shuttle.gy)
+            and math.isfinite(self.shuttle.vx)
+            and math.isfinite(self.shuttle.vy)
+        ):
+            self._invalidate_prediction_cache()
+            self._award_point(player_won=(self._last_hitter == "luna"), reason="out", now=now)
+            return
 
         if self.shuttle.gy <= top:
             self.shuttle.gy = top
             if self.shuttle.vy < 0:
                 self.shuttle.vy = abs(self.shuttle.vy) * 0.42
-
-        now = time.time()
 
         # Immediate OUT if shuttle leaves visible desktop arena laterally
         if self.shuttle.gx < (self._geo.left() - 12.0) or self.shuttle.gx > (self._geo.right() + 12.0):
@@ -1715,6 +1822,7 @@ class DesktopBadmintonSession(QObject):
                     self.shuttle.gy = top_net_y - 4.0
                     self.shuttle.vx *= 0.56
                     self.shuttle.vy = min(self.shuttle.vy, -155.0)
+                    self._invalidate_prediction_cache()
                     if self._on_net_touch:
                         self._on_net_touch(False)
                 else:
@@ -1736,6 +1844,9 @@ class DesktopBadmintonSession(QObject):
             self.shuttle.angle_deg = math.degrees(math.atan2(self.shuttle.vy, self.shuttle.vx))
         self.shuttle.trail.append((self.shuttle.gx, self.shuttle.gy))
         self.shuttle.sync_pos()
+        if self._pred_shot_seq == self._shot_seq:
+            self._pred_expected_gx = self.shuttle.gx
+            self._pred_expected_vx = self.shuttle.vx
 
         # Manual player capsule strike check (strictly left half-court)
         if self._last_hitter != "player" and now >= self._player_hit_cd:
@@ -1885,15 +1996,35 @@ class DesktopBadmintonSession(QObject):
             self.shuttle.vx, self.shuttle.vy = vx, vy
             badge = f"↗ 深场高远球 ({self._rally}拍)"
 
+        self._invalidate_prediction_cache()
         self.shuttle.angle_deg = math.degrees(math.atan2(self.shuttle.vy, self.shuttle.vx))
         self.hud.set_score(self._rally, self._player_score, self._luna_score, self._best_rally, badge=badge)
         if self._on_player_hit:
             self._on_player_hit(self._rally, is_heavy, is_max)
 
+    def _invalidate_prediction_cache(self) -> None:
+        self._shot_seq += 1
+        self._pred_map.clear()
+
     def _simulate_landing_x(self, target_y: float) -> float:
-        """Forward ballistic simulation matching `step_physics` 1-to-1 without artificial walls."""
+        """Forward ballistic simulation matching `step_physics` 1-to-1 with O(1) per-shot cache."""
         gx, gy = self.shuttle.gx, self.shuttle.gy
         vx, vy = self.shuttle.vx, self.shuttle.vy
+        ty_key = int(round(float(target_y) / 4.0))
+        if (
+            self._pred_shot_seq == self._shot_seq
+            and ty_key in self._pred_map
+            and abs(gx - self._pred_expected_gx) <= 35.0
+            and abs(vx - self._pred_expected_vx) <= 45.0
+        ):
+            return self._pred_map[ty_key]
+
+        if self._pred_shot_seq != self._shot_seq:
+            self._pred_map.clear()
+            self._pred_shot_seq = self._shot_seq
+        self._pred_expected_gx = gx
+        self._pred_expected_vx = vx
+
         top = float(self._geo.top() + 54)
         nx = self.net_x
         top_net_y = self.net_top_y
@@ -1914,12 +2045,14 @@ class DesktopBadmintonSession(QObject):
                 t_c = max(0.0, min(1.0, abs(nx - prev_gx) / span))
                 cross_y = prev_gy + (gy - prev_gy) * t_c
                 if cross_y > top_net_y + 12.0:
-                    return nx - 10.0 if prev_gx < nx else nx + 10.0
+                    gx = nx - 10.0 if prev_gx < nx else nx + 10.0
+                    break
                 if cross_y >= top_net_y - 4.0 and abs(vx) >= 120.0:
                     vx *= 0.56
                     vy = min(vy, -155.0)
             if vy > 0 and gy >= target_y:
                 break
+        self._pred_map[ty_key] = gx
         return gx
 
     def is_shuttle_going_out(self, target_y: Optional[float] = None) -> bool:
@@ -1939,12 +2072,20 @@ class DesktopBadmintonSession(QObject):
         dt = max(0.004, min(0.045, now_perf - self._last_step_ts))
         self._last_step_ts = now_perf
 
+        now = time.time()
         if self._charging:
-            self._charge_level = min(1.0, self._charge_level + dt / CHARGE_FULL_SEC)
-            if self._charge_level >= 0.99 and not self._charge_max_notified:
-                self._charge_max_notified = True
-                if self._on_charge_max:
-                    self._on_charge_max()
+            if (
+                self.input_shield.isVisible()
+                and (now - self._charge_started_ts) > 0.12
+                and not self.input_shield.is_charge_physically_held()
+            ):
+                self.release_swing()
+            else:
+                self._charge_level = min(1.0, self._charge_level + dt / CHARGE_FULL_SEC)
+                if self._charge_level >= 0.99 and not self._charge_max_notified:
+                    self._charge_max_notified = True
+                    if self._on_charge_max:
+                        self._on_charge_max()
 
         aim = self._resolve_aim_mode(charge=self._charge_level, force_drop=self._right_drop_held)
         move_dir = self.input_shield.move_dir()
@@ -1967,7 +2108,6 @@ class DesktopBadmintonSession(QObject):
             self._hitstop_left = max(0.0, self._hitstop_left - dt)
             return
 
-        now = time.time()
         if self._state == "rally":
             self.step_physics(dt)
         elif self._state == "player_serve":
@@ -1975,7 +2115,10 @@ class DesktopBadmintonSession(QObject):
             self.shuttle.gx = sx + 14.0
             self.shuttle.gy = sy - 4.0
             self.shuttle.sync_pos()
-            if not self._charging and now >= self._player_serve_auto_ts:
+            if (not self._charging and now >= self._player_serve_auto_ts) or (
+                self._charging and (now - self._charge_started_ts) > 3.5
+            ):
+                self._cancel_held_inputs()
                 self.launch_player_serve(charge=0.0, aim_mode="clear")
         elif self._state == "serve_pause":
             if self._server == "player" and now >= self._serve_due_ts:

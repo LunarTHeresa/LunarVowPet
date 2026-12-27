@@ -153,7 +153,10 @@ class LunarVowController:
             on_laser_pounced=self._handle_laser_pounced,
             on_laser_stopped=self._sync_drawer_modes,
             on_badminton_stopped=self._sync_drawer_modes,
+            on_desk_inputs_flush=self._handle_desk_inputs_flush,
         )
+        self._input_monitor = None
+        self._audio_react = None
         self._ball: Optional["DesktopBallWindow"] = None
         self._butterfly: Optional["DesktopButterflyWindow"] = None
         self._laser: Optional["DesktopLaserWindow"] = None
@@ -183,6 +186,8 @@ class LunarVowController:
             on_check_update=lambda: self._check_update_async(manual=True),
             on_set_weather_mode=self._handle_set_weather_mode,
             on_toggle_badminton=self._handle_toggle_badminton,
+            on_toggle_desk_mode=self._handle_toggle_desk_mode,
+            on_toggle_music_react=self._handle_toggle_music_react,
         )
 
         self._wire_signals()
@@ -205,10 +210,11 @@ class LunarVowController:
         self._metrics_timer.setInterval(2000)
         self._metrics_timer.timeout.connect(self._sample_metrics)
 
-        # Win32 global hotkeys: Ctrl+Alt+L (toggle visible), Ctrl+Alt+G (ghost lock)
+        # Win32 global hotkeys: Ctrl+Alt+L (toggle visible), Ctrl+Alt+G (ghost lock), Ctrl+Alt+B (desk mode)
         self._hotkeys = GlobalHotkeyFilter(
             on_toggle_visible=self._toggle_visible,
             on_toggle_lock=lambda: self._handle_toggle_click_through_lock(not self.cfg.click_through_lock),
+            on_toggle_desk_mode=self._handle_toggle_desk_mode,
         )
         self._hotkeys.register()
         self.app.installNativeEventFilter(self._hotkeys)
@@ -403,6 +409,26 @@ class LunarVowController:
         self.tray.sync_click_through_lock(cfg.click_through_lock)
         self.tray.sync_muted(cfg.muted)
         self.tray.sync_weather_mode(cfg.weather_mode)
+        self.tray.sync_desk_mode(cfg.pet_mode == "desk")
+        self.tray.sync_music_react(bool(getattr(cfg, "music_react_enabled", True)))
+        self.pet.set_desk_options(
+            bool(getattr(cfg, "desk_show_counter", True)),
+            bool(getattr(cfg, "desk_show_props", True)),
+        )
+        st_desk = self.store.get_state()
+        today_iso = datetime.date.today().isoformat()
+        desk_today = (st_desk.desk_today_keys + st_desk.desk_today_clicks) if st_desk.desk_counter_date == today_iso else 0
+        self.pet.set_desk_today_total(desk_today)
+        if cfg.pet_mode == "desk":
+            self._ensure_input_monitor()
+            self.pet.set_pet_mode("desk")
+        else:
+            self.pet.set_pet_mode("full")
+        if bool(getattr(cfg, "music_react_enabled", True)):
+            self._ensure_audio_react().start()
+        elif self._audio_react is not None:
+            self._audio_react.stop()
+            self.pet.set_audio_react(None)
         if cfg.water_reminder_min > 0:
             if self._next_water_ts is None:
                 self._next_water_ts = time.time() + cfg.water_reminder_min * 60
@@ -504,6 +530,54 @@ class LunarVowController:
         """Gate passive/repetitive action voices against configurable voice_cooldown_sec."""
         return check_action_cooldown(self._action_voice_ts, bucket, self.cfg.voice_cooldown_sec, now)
 
+    def _ensure_input_monitor(self):
+        if self._input_monitor is None:
+            from services.input_monitor import DeskInputMonitor
+
+            self._input_monitor = DeskInputMonitor()
+        self.pet.set_input_monitor(self._input_monitor)
+        return self._input_monitor
+
+    def _ensure_audio_react(self):
+        if self._audio_react is None:
+            from services.audio_react_service import AudioReactService
+
+            self._audio_react = AudioReactService(
+                is_suppressed=lambda: self.audio.is_speaking,
+            )
+        self.pet.set_audio_react(self._audio_react)
+        return self._audio_react
+
+    def _ensure_full_mode_for_spatial(self) -> None:
+        if self.pet.is_desk_mode:
+            cfg = self.store.update_config(pet_mode="full")
+            self._apply_config(cfg)
+
+    def _handle_desk_inputs_flush(self, keys_delta: int, clicks_delta: int) -> None:
+        st, milestone = self.store.record_desk_inputs(keys_delta, clicks_delta)
+        self.pet.set_desk_today_total(st.desk_today_keys + st.desk_today_clicks)
+        if milestone:
+            self.pet.spawn_celebration_hearts()
+            self._refresh_bond_ui()
+
+    def _handle_toggle_desk_mode(self) -> None:
+        new_mode = "full" if self.pet.is_desk_mode else "desk"
+        if new_mode == "desk":
+            self._stop_active_modes()
+        cfg = self.store.update_config(pet_mode=new_mode)
+        self._apply_config(cfg)
+        self.audio.play_chime() if new_mode == "desk" else self.audio.play_swoosh()
+        msg = "进入桌案伴打模式啦，陪人类一起敲键盘~ (Ctrl+Alt+B)" if new_mode == "desk" else "回到全身自由模式喽~"
+        self._speak_text_bubble(msg, PetMood.HAPPY, 2.6)
+
+    def _handle_toggle_music_react(self) -> None:
+        new_val = not bool(getattr(self.cfg, "music_react_enabled", True))
+        cfg = self.store.update_config(music_react_enabled=new_val)
+        self._apply_config(cfg)
+        self.audio.play_chime() if new_val else self.audio.play_swoosh()
+        msg = "听歌律动已开启！放音乐我就会跟着点头打节拍~" if new_val else "听歌律动已关闭~"
+        self._speak_text_bubble(msg, PetMood.HAPPY if new_val else PetMood.IDLE, 2.4)
+
     def _sync_drawer_modes(self) -> None:
         if self._drawer is not None:
             self._drawer.sync_mode_states(
@@ -514,6 +588,8 @@ class LunarVowController:
                 laser=self.pet.is_laser_mode,
                 rain=(self._effective_weather == "rain"),
                 badminton=self.pet.is_badminton_mode,
+                desk_mode=self.pet.is_desk_mode,
+                music_react=bool(getattr(self.cfg, "music_react_enabled", True)),
             )
 
     def _stop_active_modes(self, keep: str = "") -> None:
@@ -541,6 +617,7 @@ class LunarVowController:
     def _handle_toggle_toy(self) -> None:
         new_state = not self.pet.is_toy_mode
         if new_state:
+            self._ensure_full_mode_for_spatial()
             self._stop_active_modes(keep="toy")
             self._ensure_butterfly()
         self.pet.set_toy_mode(new_state)
@@ -555,6 +632,7 @@ class LunarVowController:
     def _handle_toggle_laser(self) -> None:
         new_state = not self.pet.is_laser_mode
         if new_state:
+            self._ensure_full_mode_for_spatial()
             self._stop_active_modes(keep="laser")
             self._ensure_laser()
         self.pet.set_laser_mode(new_state)
@@ -577,9 +655,13 @@ class LunarVowController:
             self.pet.set_badminton_mode(False)
             if self._badminton is not None:
                 self._badminton.stop()
+            self.audio.set_keep_awake(False)
+            self.bubble.set_click_through(False)
+            self._refresh_bond_ui()
             self._sync_drawer_modes()
             self.audio.play_swoosh()
             return
+        self._ensure_full_mode_for_spatial()
         self._stop_active_modes(keep="badminton")
         if self._drawer is not None and self._drawer.isVisible():
             self._drawer.hide()
@@ -599,6 +681,9 @@ class LunarVowController:
         self.pet.set_facing_left(True)
         st = self.store.get_state()
         bd = self._ensure_badminton()
+        self.audio.set_keep_awake(True)
+        self.audio.prewarm_badminton_sfx()
+        self.bubble.set_click_through(True)
         self.pet.set_badminton_mode(True)
         bd.start(
             geo,
@@ -629,8 +714,6 @@ class LunarVowController:
 
     def _handle_badminton_luna_hit(self, rally: int, is_smash: bool) -> None:
         self.audio.play_racket_hit(smash=is_smash)
-        self.store.add_affection(2)
-        self._refresh_bond_ui()
         if rally in (5, 10, 15, 20) or (rally >= 10 and rally % 10 == 0):
             self.pet.spawn_celebration_hearts()
             self._speak_text_bubble(f"厉害！已经连打 {rally} 拍了，看招~", PetMood.CHEER, 1.8)
@@ -640,7 +723,8 @@ class LunarVowController:
 
     def _handle_badminton_point(self, player_won: bool, rally: int, p_score: int, l_score: int) -> None:
         _st, is_record = self.store.record_badminton_rally(rally)
-        self._refresh_bond_ui()
+        if self._drawer is not None and self._drawer.isVisible():
+            self._refresh_bond_ui()
         if player_won:
             self.audio.play_swoosh()
             self.animator.set_mood(PetMood.POUT, hold_sec=2.6, force=True)
@@ -659,7 +743,8 @@ class LunarVowController:
 
     def _handle_badminton_match_finished(self, player_won: bool, p_score: int, l_score: int, best_rally: int) -> None:
         self.store.record_badminton_match(player_won, best_rally)
-        self._refresh_bond_ui()
+        if self._drawer is not None and self._drawer.isVisible():
+            self._refresh_bond_ui()
         self.audio.play_chime()
         if player_won:
             self.animator.set_mood(PetMood.POUT, hold_sec=4.0, force=True)
@@ -680,6 +765,9 @@ class LunarVowController:
 
     def _handle_badminton_stopped(self) -> None:
         self.pet.set_badminton_mode(False)
+        self.audio.set_keep_awake(False)
+        self.bubble.set_click_through(False)
+        self._refresh_bond_ui()
         self._sync_drawer_modes()
         self.audio.play_swoosh()
 
@@ -762,6 +850,7 @@ class LunarVowController:
             self._sync_drawer_modes()
             self.audio.play_swoosh()
             return
+        self._ensure_full_mode_for_spatial()
         self._stop_active_modes(keep="ball")
         self.animator.clear_special_states()
         cx = self.pet.x() + self.pet.width() * 0.5
@@ -803,6 +892,7 @@ class LunarVowController:
     def _handle_toggle_dance(self) -> None:
         active = not self.pet.is_dancing
         if active:
+            self._ensure_full_mode_for_spatial()
             self._stop_active_modes(keep="dance")
             self.animator.clear_special_states()
         self.pet.set_dance_mode(active)
@@ -1103,7 +1193,18 @@ class LunarVowController:
             self._play_prebaked_line("acc_wear")
 
     def _handle_cute_action(self, action: str) -> None:
-        if action == "perch":
+        if action == "desk_mode":
+            self._handle_toggle_desk_mode()
+        elif action == "desk_mode_on":
+            if not self.pet.is_desk_mode:
+                self._handle_toggle_desk_mode()
+        elif action == "full_mode":
+            if self.pet.is_desk_mode:
+                self._handle_toggle_desk_mode()
+        elif action == "music_react":
+            self._handle_toggle_music_react()
+        elif action == "perch":
+            self._ensure_full_mode_for_spatial()
             if self.pet.perch_on_foreground_window():
                 self._stop_active_modes(keep="perch")
                 self._sync_drawer_modes()
@@ -1112,6 +1213,7 @@ class LunarVowController:
             else:
                 self._speak_text_bubble("没有能坐的小窗口呢…", PetMood.POUT, 2.2)
         elif action == "edge_peek":
+            self._ensure_full_mode_for_spatial()
             self._stop_active_modes(keep="edge_peek")
             self.audio.play_swoosh()
             self.pet.trigger_edge_peek()
@@ -1128,6 +1230,7 @@ class LunarVowController:
         elif action == "minigame":
             self._open_minigame_dialog()
         elif action == "waltz":
+            self._ensure_full_mode_for_spatial()
             self._stop_active_modes()
             self._sync_drawer_modes()
             self.audio.play_chime()
@@ -1135,6 +1238,7 @@ class LunarVowController:
             if self.can_speak_action("waltz"):
                 self._play_prebaked_line("action_patrol")
         elif action == "hug_homu":
+            self._ensure_full_mode_for_spatial()
             self._stop_active_modes()
             self._sync_drawer_modes()
             self.audio.play_chime()
@@ -1171,6 +1275,8 @@ class LunarVowController:
             self.audio.play_swoosh()
             self.pet.spawn_emote("✨")
         elif action == "toggle_patrol":
+            if not self.cfg.patrol_enabled:
+                self._ensure_full_mode_for_spatial()
             cfg = self.store.update_config(patrol_enabled=not self.cfg.patrol_enabled)
             self._apply_config(cfg)
             if cfg.patrol_enabled:
@@ -1574,6 +1680,12 @@ class LunarVowController:
             self._countdown_timer.stop()
 
     def _poll_desktop(self) -> None:
+        if (
+            self.pet.is_badminton_mode
+            and not self.watcher.focus_state().active
+            and (self._alarm_at is None or time.time() < self._alarm_at)
+        ):
+            return
         snap, focus, line_id = self.watcher.poll(self.cfg.app_spy_enabled, self.cfg.app_spy_interval_sec)
         st = self.store.decay_care()
         self.pet.set_hud_info(st.level, st.title, st.affection_xp, focus)
@@ -1720,7 +1832,13 @@ class LunarVowController:
         self._apply_config(cfg)
 
     def shutdown(self) -> None:
+        self.pet.flush_pending_desk_inputs()
         self.store.update_config(pos_x=self.pet.x(), pos_y=self.pet.y())
+        try:
+            if self._audio_react is not None:
+                self._audio_react.stop()
+        except Exception:
+            pass
         try:
             self._countdown_timer.stop()
         except Exception:
@@ -1737,6 +1855,10 @@ class LunarVowController:
         try:
             if self._laser is not None:
                 self._laser.stop()
+        except Exception:
+            pass
+        try:
+            self.audio.set_keep_awake(False)
         except Exception:
             pass
         try:

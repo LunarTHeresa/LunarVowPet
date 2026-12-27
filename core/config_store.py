@@ -215,6 +215,10 @@ class ConfigStore:
                 rps_draws=self._state.rps_draws,
                 quiz_correct=self._state.quiz_correct,
                 quiz_total=self._state.quiz_total,
+                desk_counter_date=self._state.desk_counter_date,
+                desk_today_keys=self._state.desk_today_keys,
+                desk_today_clicks=self._state.desk_today_clicks,
+                desk_total_inputs=self._state.desk_total_inputs,
                 unlocked_lines=list(self._state.unlocked_lines),
                 chat_history=[dict(item) for item in self._state.chat_history],
             )
@@ -429,3 +433,40 @@ class ConfigStore:
             self._persist_state(self._state)
             st = self.get_state()
             return st, (st.level > old_lvl)
+
+    def record_desk_inputs(
+        self,
+        keys_delta: int,
+        clicks_delta: int,
+        today_str: Optional[str] = None,
+    ) -> Tuple[BondState, bool]:
+        """Persist privacy-safe desk mode input counts with daily reset and 500-input milestone XP."""
+        kd = max(0, int(keys_delta))
+        cd = max(0, int(clicks_delta))
+        today = today_str or datetime.date.today().isoformat()
+        with self._lock:
+            changed = False
+            if self._state.desk_counter_date != today:
+                self._state.desk_counter_date = today
+                self._state.desk_today_keys = 0
+                self._state.desk_today_clicks = 0
+                changed = True
+            if kd == 0 and cd == 0:
+                if changed:
+                    self._persist_state(self._state)
+                return self.get_state(), False
+
+            old_today = int(self._state.desk_today_keys) + int(self._state.desk_today_clicks)
+            self._state.desk_today_keys = int(self._state.desk_today_keys) + kd
+            self._state.desk_today_clicks = int(self._state.desk_today_clicks) + cd
+            self._state.desk_total_inputs = int(self._state.desk_total_inputs) + kd + cd
+            new_today = old_today + kd + cd
+
+            milestones = (new_today // 500) - (old_today // 500)
+            if milestones > 0:
+                self._state.affection_xp = max(0, int(self._state.affection_xp) + milestones * 3)
+                self._state.mood_score = min(100, int(self._state.mood_score) + min(6, milestones * 2))
+                self._state.last_care_ts = time.time()
+                self._recompute_bond()
+            self._persist_state(self._state)
+            return self.get_state(), (milestones > 0)
